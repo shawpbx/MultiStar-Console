@@ -1,0 +1,16 @@
+[Unit]
+Description=YSFGateway System Fusion Gateway
+After=network-online.target mosquitto.service
+Wants=network-online.target mosquitto.service
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+WorkingDirectory=/var/log/mmdvm
+ExecStart=/usr/local/bin/YSFGateway /etc/mmdvmhost/YSFGateway.ini
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

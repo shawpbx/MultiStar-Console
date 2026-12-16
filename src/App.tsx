@@ -1,0 +1,430 @@
+import { useCallback, useEffect, useState } from 'react';
+import { FileCode2, Sliders, Terminal } from 'lucide-react';
+import { ArchitectureView } from './components/ArchitectureView';
+import { ConfigEditorView } from './components/ConfigEditorView';
+import { CrossModeView } from './components/CrossModeView';
+import { FleetControlView } from './components/FleetControlView';
+import { LiveActivityView } from './components/LiveActivityView';
+import { RawLogView } from './components/RawLogView';
+import { Sidebar } from './components/Sidebar';
+import { TopBar } from './components/TopBar';
+import type {
+  ConnectionsResponse,
+  CrossModeBridgeId,
+  CrossModeConfig,
+  CrossModeSavePayload,
+  DigitalModeId,
+  HeardEntry,
+  MmdvmConfig,
+  MmdvmConfigSavePayload,
+  NavTab,
+  ServiceStatus,
+  SetupSubTab,
+} from './types';
+
+interface ToastMessage {
+  id: number;
+  tone: 'success' | 'error';
+  text: string;
+}
+
+const SETUP_SUB_TABS: Array<{ id: SetupSubTab; label: string; icon: typeof Sliders }> = [
+  { id: 'config', label: 'Configuration', icon: Sliders },
+  { id: 'logs', label: 'Raw Log', icon: Terminal },
+  { id: 'install', label: 'Install & System', icon: FileCode2 },
+];
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>('live');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [entries, setEntries] = useState<HeardEntry[]>([]);
+  const [rawLines, setRawLines] = useState<string[]>([]);
+  const [activeTransmission, setActiveTransmission] = useState<HeardEntry | null>(null);
+  const [status, setStatus] = useState<ServiceStatus | null>(null);
+  const [config, setConfig] = useState<MmdvmConfig | null>(null);
+  const [crossmode, setCrossmode] = useState<CrossModeConfig | null>(null);
+  const [connections, setConnections] = useState<ConnectionsResponse | null>(null);
+
+  const [loadingLogs, setLoadingLogs] = useState(true);
+  const [loadingConfig, setLoadingConfig] = useState(true);
+  const [loadingCrossmode, setLoadingCrossmode] = useState(true);
+  const [loadingConnections, setLoadingConnections] = useState(true);
+  const [streamState, setStreamState] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
+  const [logError, setLogError] = useState<string | null>(null);
+
+  const [serviceBusy, setServiceBusy] = useState(false);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  const pushToast = useCallback((tone: 'success' | 'error', text: string) => {
+    const id = Date.now();
+    setToast({ id, tone, text });
+    window.setTimeout(() => {
+      setToast((prev) => (prev && prev.id === id ? null : prev));
+    }, 3600);
+  }, []);
+
+  const fetchConfig = useCallback(async () => {
+    setLoadingConfig(true);
+    try {
+      const res = await fetch('/api/config');
+      if (!res.ok) throw new Error('Unable to load MMDVM.ini');
+      const data: MmdvmConfig = await res.json();
+      setConfig(data);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to load MMDVM.ini');
+    } finally {
+      setLoadingConfig(false);
+    }
+  }, [pushToast]);
+
+  const fetchCrossmode = useCallback(async () => {
+    setLoadingCrossmode(true);
+    try {
+      const res = await fetch('/api/crossmode');
+      if (!res.ok) throw new Error('Unable to load CrossMode.ini');
+      const data: CrossModeConfig = await res.json();
+      setCrossmode(data);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to load CrossMode.ini');
+    } finally {
+      setLoadingCrossmode(false);
+    }
+  }, [pushToast]);
+
+  const fetchConnections = useCallback(async () => {
+    setLoadingConnections(true);
+    try {
+      const res = await fetch('/api/connections');
+      if (!res.ok) throw new Error('Unable to load talkgroup connections');
+      const data: ConnectionsResponse = await res.json();
+      setConnections(data);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to load talkgroup connections');
+    } finally {
+      setLoadingConnections(false);
+    }
+  }, [pushToast]);
+
+  useEffect(() => {
+    void fetchConfig();
+    void fetchCrossmode();
+    void fetchConnections();
+  }, [fetchConfig, fetchCrossmode, fetchConnections]);
+
+  // Real-time Server-Sent Events connection to MMDVM log tail
+  useEffect(() => {
+    let source: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let unmounted = false;
+
+    const connect = () => {
+      if (unmounted) return;
+      setStreamState((prev) => (prev === 'connected' ? 'connected' : 'connecting'));
+      source = new EventSource('/api/logs/stream');
+
+      source.onopen = () => {
+        if (unmounted) return;
+        setStreamState('connected');
+        setLogError(null);
+      };
+
+      source.onmessage = (event) => {
+        if (unmounted) return;
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'snapshot') {
+            setEntries(Array.isArray(msg.entries) ? msg.entries : []);
+            setRawLines(Array.isArray(msg.rawLines) ? msg.rawLines : []);
+            setActiveTransmission(msg.activeTransmission || null);
+            if (msg.status) setStatus(msg.status);
+            setLoadingLogs(false);
+          } else if (msg.type === 'line') {
+            if (typeof msg.rawLine === 'string') {
+              setRawLines((prev) => [...prev.slice(-249), msg.rawLine]);
+            }
+            setActiveTransmission(msg.activeTransmission || null);
+            if (msg.entry && msg.entry.status === 'completed') {
+              const incoming: HeardEntry = msg.entry;
+              setEntries((prev) => {
+                if (prev.some((item) => item.id === incoming.id)) return prev;
+                return [incoming, ...prev].slice(0, 150);
+              });
+            }
+            if (msg.activeTransmission !== undefined) {
+              setStatus((prev) => (prev ? { ...prev, activeTransmission: msg.activeTransmission } : prev));
+            }
+          } else if (msg.type === 'heartbeat' && msg.status) {
+            setStatus(msg.status);
+            setActiveTransmission(msg.status.activeTransmission || null);
+          }
+        } catch {
+          // Ignore malformed SSE frames
+        }
+      };
+
+      source.onerror = () => {
+        if (unmounted) return;
+        setStreamState('reconnecting');
+        source?.close();
+        reconnectTimer = window.setTimeout(connect, 2500);
+      };
+    };
+
+    connect();
+
+    return () => {
+      unmounted = true;
+      source?.close();
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    };
+  }, []);
+
+  const handleServiceAction = async (action: 'start' | 'stop' | 'restart') => {
+    setServiceBusy(true);
+    try {
+      const res = await fetch(`/api/service/${action}`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `Failed to ${action} MMDVMHost`);
+      if (data.status) {
+        setStatus(data.status);
+        setActiveTransmission(data.status.activeTransmission || null);
+      }
+      const pastTense = action === 'start' ? 'started' : action === 'stop' ? 'stopped' : 'restarted';
+      pushToast('success', `MMDVMHost ${pastTense} via systemd.`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : `Failed to ${action} MMDVMHost`);
+    } finally {
+      setServiceBusy(false);
+    }
+  };
+
+  const handleSaveConfig = async (
+    payload: MmdvmConfigSavePayload,
+    restartAfter: boolean,
+  ) => {
+    const res = await fetch('/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.detail || 'Unable to write MMDVM.ini');
+    }
+    if (data.config) {
+      setConfig(data.config);
+    }
+    void fetchConnections();
+    if (restartAfter) {
+      await handleServiceAction('restart');
+    } else {
+      pushToast('success', 'Saved changes to MMDVM.ini.');
+    }
+  };
+
+  const handleSaveCrossMode = async (payload: CrossModeSavePayload) => {
+    const res = await fetch('/api/crossmode', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.detail || 'Unable to write CrossMode.ini');
+    }
+    if (data.crossmode) {
+      setCrossmode(data.crossmode);
+    }
+    pushToast(
+      'success',
+      payload.syncServices
+        ? 'Saved CrossMode.ini and synced bridge services.'
+        : 'Saved changes to CrossMode.ini.',
+    );
+  };
+
+  const handleBridgeAction = async (
+    bridge: CrossModeBridgeId,
+    action: 'start' | 'stop' | 'restart',
+  ) => {
+    try {
+      const res = await fetch(`/api/crossmode/${bridge}/${action}`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `Failed to ${action} ${bridge}`);
+      if (data.crossmode) {
+        setCrossmode(data.crossmode);
+      }
+      const pastTense = action === 'start' ? 'started' : action === 'stop' ? 'stopped' : 'restarted';
+      pushToast('success', `${bridge.toUpperCase()} ${pastTense} via systemd.`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : `Failed to ${action} ${bridge}`);
+    }
+  };
+
+  const handleConnectMode = async (mode: DigitalModeId, target: string, slot?: 1 | 2) => {
+    try {
+      const res = await fetch(`/api/connections/${mode}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(slot ? { target, slot } : { target }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `Failed to connect ${mode.toUpperCase()}`);
+      if (data.connections) {
+        setConnections(data.connections);
+      }
+      pushToast('success', data.message || `Linked ${mode.toUpperCase()} to ${target}.`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : `Failed to link ${mode.toUpperCase()}`);
+    }
+  };
+
+  const handleDisconnectMode = async (mode: DigitalModeId, slot?: 1 | 2) => {
+    try {
+      const res = await fetch(`/api/connections/${mode}/disconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(slot ? { slot } : {}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `Failed to unlink ${mode.toUpperCase()}`);
+      if (data.connections) {
+        setConnections(data.connections);
+      }
+      pushToast('success', data.message || `Unlinked ${mode.toUpperCase()}.`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : `Failed to unlink ${mode.toUpperCase()}`);
+    }
+  };
+
+  const isSetupView = activeTab === 'config' || activeTab === 'logs' || activeTab === 'install';
+
+  return (
+    <div className="min-h-screen flex bg-[#090D14] text-[#E6EDF5]">
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        status={status}
+        config={config}
+        crossmode={crossmode}
+        serviceBusy={serviceBusy}
+        onServiceAction={(action) => void handleServiceAction(action)}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        <TopBar
+          activeTab={activeTab}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+        />
+
+        <main className="flex-1 px-5 lg:px-8 py-6 max-w-[1440px] w-full">
+          {toast && (
+            <div
+              role="status"
+              className={`mb-5 px-4 py-2.5 text-xs font-medium rounded-md border flex items-center justify-between ${
+                toast.tone === 'success'
+                  ? 'bg-emerald-950/35 border-emerald-500/35 text-emerald-300'
+                  : 'bg-rose-950/35 border-rose-500/35 text-rose-300'
+              }`}
+            >
+              <span>{toast.text}</span>
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                className="ml-4 text-slate-400 hover:text-slate-100"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {isSetupView && (
+            <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-[#1F2A3C]">
+              <div>
+                <h2 className="text-base font-semibold text-slate-100">Setup</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Configure MMDVMHost hardware &amp; modes, inspect raw logs, and review native system files.
+                </p>
+              </div>
+              <div
+                role="tablist"
+                aria-label="Setup sections"
+                className="inline-flex items-center gap-1 p-1 bg-[#111722] border border-[#1F2A3C] rounded-lg overflow-x-auto self-start sm:self-auto"
+              >
+                {SETUP_SUB_TABS.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setActiveTab(item.id)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                        active
+                          ? 'bg-[#1D283A] text-cyan-300'
+                          : 'text-slate-400 hover:text-slate-100'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'live' && (
+            <LiveActivityView
+              entries={entries}
+              activeTransmission={activeTransmission}
+              status={status}
+              config={config}
+              connections={connections}
+              loadingConnections={loadingConnections}
+              onConnectMode={handleConnectMode}
+              onDisconnectMode={handleDisconnectMode}
+              onOpenConfig={() => setActiveTab('config')}
+              streamState={streamState}
+              loading={loadingLogs}
+              error={logError}
+            />
+          )}
+
+          {activeTab === 'config' && (
+            <ConfigEditorView
+              config={config}
+              loading={loadingConfig}
+              onSaveConfig={handleSaveConfig}
+            />
+          )}
+
+          {activeTab === 'crossmode' && (
+            <CrossModeView
+              crossmode={crossmode}
+              loading={loadingCrossmode}
+              onSaveCrossMode={handleSaveCrossMode}
+              onBridgeAction={handleBridgeAction}
+            />
+          )}
+
+          {activeTab === 'fleet' && <FleetControlView onNotify={pushToast} />}
+
+          {activeTab === 'logs' && (
+            <RawLogView
+              rawLines={rawLines}
+              logFile={status?.logFile || './logs/MMDVM.log'}
+            />
+          )}
+
+          {activeTab === 'install' && <ArchitectureView />}
+        </main>
+      </div>
+    </div>
+  );
+}

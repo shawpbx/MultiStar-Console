@@ -1,0 +1,16 @@
+[Unit]
+Description=NXDNGateway NXDN Digital Voice Gateway
+After=network-online.target mosquitto.service
+Wants=network-online.target mosquitto.service
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+WorkingDirectory=/var/log/mmdvm
+ExecStart=/usr/local/bin/NXDNGateway /etc/mmdvmhost/NXDNGateway.ini
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

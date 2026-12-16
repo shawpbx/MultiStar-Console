@@ -1,0 +1,24 @@
+[Unit]
+Description=MultiStarConsole MMDVM Web Dashboard
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=multistarconsole
+Group=mmdvm
+SupplementaryGroups=dialout
+WorkingDirectory=/opt/multistarconsole
+Environment=MOCK_MODE=false
+Environment=MMDVM_INI_PATH=/etc/mmdvmhost/MMDVM.ini
+Environment=CROSSMODE_INI_PATH=/etc/mmdvmhost/CrossMode.ini
+Environment=MMDVM_LOG_DIR=/var/log/mmdvm
+Environment=MMDVM_STDOUT_LOG=/var/log/mmdvm/mmdvmhost-stdout.log
+Environment=MMDVM_SERVICE=mmdvmhost.service
+Environment=MULTISTARCONSOLE_STATIC_DIR=/opt/multistarconsole/dist
+ExecStart=/opt/multistarconsole/venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

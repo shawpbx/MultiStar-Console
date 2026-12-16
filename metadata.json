@@ -1,0 +1,6 @@
+{
+  "name": "MultiStarConsole",
+  "description": "Modern dark-mode MMDVM digital voice hotspot dashboard and INI manager for Raspberry Pi 4/5 and Debian 12/13.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

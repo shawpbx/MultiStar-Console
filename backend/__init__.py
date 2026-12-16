@@ -1,0 +1,1 @@
+"""MultiStarConsole backend package."""

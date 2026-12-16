@@ -1,0 +1,2744 @@
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import dotenv from 'dotenv';
+import express, { Request, Response } from 'express';
+import { createServer as createViteServer } from 'vite';
+
+dotenv.config();
+
+const execFileAsync = promisify(execFile);
+
+const ROOT_DIR = process.cwd();
+const PORT = Number(process.env.PORT || 3000);
+const MOCK_MODE = (process.env.MOCK_MODE ?? 'true').toLowerCase() !== 'false';
+const MMDVM_INI_PATH = path.resolve(ROOT_DIR, process.env.MMDVM_INI_PATH || './config/MMDVM.ini');
+const CROSSMODE_INI_PATH = path.resolve(ROOT_DIR, process.env.CROSSMODE_INI_PATH || './config/CrossMode.ini');
+const FLEET_CONFIG_PATH = path.join(path.dirname(MMDVM_INI_PATH), 'Fleet.json');
+const MMDVM_LOG_DIR = path.resolve(ROOT_DIR, process.env.MMDVM_LOG_DIR || './logs');
+const MMDVM_STDOUT_LOG = process.env.MMDVM_STDOUT_LOG || '/var/log/mmdvm/mmdvmhost-stdout.log';
+const rawService = (process.env.MMDVM_SERVICE || 'mmdvmhost.service').trim();
+const MMDVM_SERVICE = rawService.endsWith('.service') ? rawService : `${rawService}.service`;
+
+const CALLSIGN_RE = /^[A-Z0-9/-]{3,12}$/;
+const UART_PORT_RE = /^\/dev\/[a-zA-Z0-9._:/+-]{1,180}$/;
+const SERIAL_DEV_NAME_RE = /^(ttyACM|ttyUSB|ttyAMA)\d+$/;
+const HOST_RE = /^[a-zA-Z0-9.-]{1,128}$/;
+const ALLOWED_BAUD_RATES = new Set([9600, 19200, 38400, 57600, 115200, 230400, 460800]);
+const ALLOWED_ACTIONS = new Set(['start', 'stop', 'restart']);
+const ALLOWED_BRIDGES = ['ysf2dmr', 'dmr2ysf', 'ysf2p25', 'ysf2nxdn', 'dmr2nxdn'] as const;
+type CrossModeBridgeId = (typeof ALLOWED_BRIDGES)[number];
+const ALLOWED_BRIDGE_SET = new Set<string>(ALLOWED_BRIDGES);
+const ALLOWED_DIGITAL_MODES = ['dmr', 'ysf', 'dstar', 'p25', 'nxdn'] as const;
+type DigitalModeId = (typeof ALLOWED_DIGITAL_MODES)[number];
+const ALLOWED_DIGITAL_MODE_SET = new Set<string>(ALLOWED_DIGITAL_MODES);
+const YSF_ROOM_RE = /^[A-Za-z0-9._ -]{1,32}$/;
+const DSTAR_REFLECTOR_RE = /^(REF|XRF|DCS|XLX)[0-9]{3}[A-Z]$/;
+const ALLOWED_SYSTEMD_UNITS = new Set<string>([
+  'mmdvmhost.service',
+  'ysfgateway.service',
+  'p25gateway.service',
+  'nxdngateway.service',
+  'ysf2dmr.service',
+  'dmr2ysf.service',
+  'ysf2p25.service',
+  'ysf2nxdn.service',
+  'dmr2nxdn.service',
+]);
+
+if (!ALLOWED_SYSTEMD_UNITS.has(MMDVM_SERVICE)) {
+  throw new Error(`Unsupported MMDVM_SERVICE environment value: ${MMDVM_SERVICE}`);
+}
+
+// Strict allowlist for inspectable installer, systemd, config & backend files in the UI
+const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPath: string }> = {
+  'install.sh': { label: 'install.sh', language: 'bash', relPath: 'install.sh' },
+  'systemd/multistarconsole-web.service': {
+    label: 'systemd/multistarconsole-web.service',
+    language: 'ini',
+    relPath: 'systemd/multistarconsole-web.service',
+  },
+  'systemd/mmdvmhost.service': {
+    label: 'systemd/mmdvmhost.service',
+    language: 'ini',
+    relPath: 'systemd/mmdvmhost.service',
+  },
+  'systemd/ysfgateway.service': {
+    label: 'systemd/ysfgateway.service',
+    language: 'ini',
+    relPath: 'systemd/ysfgateway.service',
+  },
+  'systemd/p25gateway.service': {
+    label: 'systemd/p25gateway.service',
+    language: 'ini',
+    relPath: 'systemd/p25gateway.service',
+  },
+  'systemd/nxdngateway.service': {
+    label: 'systemd/nxdngateway.service',
+    language: 'ini',
+    relPath: 'systemd/nxdngateway.service',
+  },
+  'systemd/multistarconsole-mosquitto.conf': {
+    label: 'systemd/multistarconsole-mosquitto.conf',
+    language: 'text',
+    relPath: 'systemd/multistarconsole-mosquitto.conf',
+  },
+  'config/MMDVM.ini': { label: 'config/MMDVM.ini', language: 'ini', relPath: 'config/MMDVM.ini' },
+  'config/YSFGateway.ini': { label: 'config/YSFGateway.ini', language: 'ini', relPath: 'config/YSFGateway.ini' },
+  'config/P25Gateway.ini': { label: 'config/P25Gateway.ini', language: 'ini', relPath: 'config/P25Gateway.ini' },
+  'config/NXDNGateway.ini': { label: 'config/NXDNGateway.ini', language: 'ini', relPath: 'config/NXDNGateway.ini' },
+  'config/CrossMode.ini': { label: 'config/CrossMode.ini', language: 'ini', relPath: 'config/CrossMode.ini' },
+  'backend/main.py': { label: 'backend/main.py', language: 'python', relPath: 'backend/main.py' },
+  'backend/mmdvm_parser.py': { label: 'backend/mmdvm_parser.py', language: 'python', relPath: 'backend/mmdvm_parser.py' },
+  'CREDITS.md': { label: 'CREDITS.md', language: 'markdown', relPath: 'CREDITS.md' },
+};
+
+export interface HeardEntry {
+  id: string;
+  timestamp: string;
+  mode: string;
+  modeGroup: 'DMR' | 'YSF' | 'D-Star' | 'P25' | 'NXDN';
+  source: 'RF' | 'Net';
+  callsign: string;
+  dmrId: string | null;
+  target: string;
+  duration: number | null;
+  ber: number | null;
+  packetLoss: number | null;
+  status: 'completed' | 'transmitting';
+  rawLine: string;
+}
+
+// ---------------------------------------------------------------------------
+// Authentic MMDVM-YYYY-MM-DD.log Parser (Mirrors backend/mmdvm_parser.py)
+// ---------------------------------------------------------------------------
+const LOG_PREFIX_RE = /^([A-Z]):\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+(.+)$/;
+
+const END_PATTERNS: Array<{ group: HeardEntry['modeGroup']; re: RegExp }> = [
+  {
+    group: 'DMR',
+    re: /^(DMR Slot [12]),\s+received\s+(RF|network)\s+(?:end of voice transmission|voice transmission lost|watchdog has expired)(?:\s+from\s+(.+?)\s+to\s+([^,]+))?(?:,\s*([\d.]+)\s+seconds)?(?:,\s*([\d.]+)%\s+packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i,
+  },
+  {
+    group: 'YSF',
+    re: /^(YSF),\s+received\s+(RF|network)\s+(?:end of transmission|data lost)(?:\s+from\s+(.+?)\s+to\s+(.+?))?\s*,\s*([\d.]+)\s+seconds(?:,\s*([\d.]+)%\s+packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i,
+  },
+  {
+    group: 'D-Star',
+    re: /^(D-Star),\s+received\s+(RF|network)\s+(?:end of transmission|transmission lost)(?:\s+from\s+(.+?)\s+to\s+(.+?))?\s*,\s*([\d.]+)\s+seconds(?:,\s*([\d.]+)%\s+packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i,
+  },
+  {
+    group: 'P25',
+    re: /^(P25),\s+received\s+(RF|network)\s+(?:end of transmission|transmission lost)(?:\s+from\s+(.+?)\s+to\s+([^,]+))?(?:,\s*([\d.]+)\s+seconds)?(?:,\s*([\d.]+)%\s+packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i,
+  },
+  {
+    group: 'NXDN',
+    re: /^(NXDN),\s+received\s+(RF|network)\s+(?:end of voice transmission|transmission lost)(?:\s+from\s+(.+?)\s+to\s+([^,]+))?(?:,\s*([\d.]+)\s+seconds)?(?:,\s*([\d.]+)%\s+packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i,
+  },
+];
+
+const START_PATTERNS: Array<{ group: HeardEntry['modeGroup']; re: RegExp }> = [
+  {
+    group: 'DMR',
+    re: /^(DMR Slot [12]),\s+received\s+(RF|network)\s+voice header\s+from\s+(.+?)\s+to\s+(.+)$/i,
+  },
+  {
+    group: 'YSF',
+    re: /^(YSF),\s+received\s+(RF|network)\s+(?:data|header)\s+from\s+(.+?)\s+to\s+(.+?)(?:\s+at\s+.+)?$/i,
+  },
+  {
+    group: 'D-Star',
+    re: /^(D-Star),\s+received\s+(RF|network)\s+header\s+from\s+(.+?)\s+to\s+(.+?)(?:\s+via\s+(\S+))?$/i,
+  },
+  {
+    group: 'P25',
+    re: /^(P25),\s+received\s+(RF|network)\s+(?:transmission|voice header)\s+from\s+(.+?)\s+to\s+(.+)$/i,
+  },
+  {
+    group: 'NXDN',
+    re: /^(NXDN),\s+received\s+(RF|network)\s+voice header\s+from\s+(.+?)\s+to\s+(.+)$/i,
+  },
+];
+
+function normalizeCallsign(raw: string): { callsign: string; dmrId: string | null } {
+  const cleaned = raw.trim().replace(/\s+/g, ' ');
+  const parenMatch = cleaned.match(/^([A-Z0-9/-]+)\s*\((\d{6,8})\)$/i);
+  if (parenMatch) {
+    return { callsign: parenMatch[1].toUpperCase(), dmrId: parenMatch[2] };
+  }
+  if (/^\d+$/.test(cleaned)) {
+    return { callsign: cleaned, dmrId: cleaned };
+  }
+  return { callsign: cleaned.toUpperCase(), dmrId: null };
+}
+
+function parseMmdvmLine(line: string): HeardEntry | null {
+  const stripped = line.trim();
+  if (!stripped) return null;
+  const prefix = stripped.match(LOG_PREFIX_RE);
+  if (!prefix) return null;
+
+  const timestamp = prefix[2].split('.')[0];
+  const message = prefix[3].trim();
+  const id = crypto.createHash('sha1').update(stripped).digest('hex').slice(0, 12);
+
+  for (const { group, re } of END_PATTERNS) {
+    const m = message.match(re);
+    if (m) {
+      const mode = m[1] || group;
+      const source: 'RF' | 'Net' = m[2].toLowerCase() === 'rf' ? 'RF' : 'Net';
+      const { callsign, dmrId } = normalizeCallsign(m[3] || 'UNKNOWN');
+      const target = (m[4] || 'ALL').trim().replace(/\s+/g, ' ');
+      const duration = m[5] !== undefined ? Number(m[5]) : null;
+      const packetLoss = m[6] !== undefined ? Number(m[6]) : source === 'Net' ? 0.0 : null;
+      const ber = m[7] !== undefined ? Number(m[7]) : null;
+      return {
+        id,
+        timestamp,
+        mode,
+        modeGroup: group,
+        source,
+        callsign,
+        dmrId,
+        target,
+        duration,
+        ber,
+        packetLoss,
+        status: 'completed',
+        rawLine: stripped,
+      };
+    }
+  }
+
+  for (const { group, re } of START_PATTERNS) {
+    const m = message.match(re);
+    if (m) {
+      const mode = m[1] || group;
+      const source: 'RF' | 'Net' = m[2].toLowerCase() === 'rf' ? 'RF' : 'Net';
+      const { callsign, dmrId } = normalizeCallsign(m[3] || 'UNKNOWN');
+      let target = (m[4] || 'ALL').trim().replace(/\s+/g, ' ');
+      if (m[5]) {
+        target = `${target} (${m[5]})`;
+      }
+      return {
+        id,
+        timestamp,
+        mode,
+        modeGroup: group,
+        source,
+        callsign,
+        dmrId,
+        target,
+        duration: null,
+        ber: null,
+        packetLoss: null,
+        status: 'transmitting',
+        rawLine: stripped,
+      };
+    }
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// INI Reader & Comment-Preserving Writer
+// ---------------------------------------------------------------------------
+function parseIniToSections(content: string): Record<string, Record<string, string>> {
+  const sections: Record<string, Record<string, string>> = {};
+  let current = '';
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    if (line.startsWith('[') && line.endsWith(']')) {
+      current = line.slice(1, -1).trim();
+      if (!sections[current]) sections[current] = {};
+      continue;
+    }
+    const idx = line.indexOf('=');
+    if (idx > 0 && current) {
+      const key = line.slice(0, idx).trim();
+      const val = line.slice(idx + 1).trim();
+      sections[current][key] = val;
+    }
+  }
+  return sections;
+}
+
+function maskIniSecrets(rawText: string): string {
+  return rawText
+    .split(/\r?\n/)
+    .map((line) => {
+      if (/^\s*(?:DMR)?Password\s*=\s*\S+/i.test(line)) {
+        const key = line.slice(0, line.indexOf('='));
+        return `${key}=••••••••`;
+      }
+      return line;
+    })
+    .join('\n');
+}
+
+function readConfigFromDisk() {
+  if (!fs.existsSync(MMDVM_INI_PATH)) {
+    throw new Error(`MMDVM.ini not found at ${MMDVM_INI_PATH}`);
+  }
+  const rawIni = fs.readFileSync(MMDVM_INI_PATH, 'utf-8');
+  const s = parseIniToSections(rawIni);
+
+  const getBool = (sec: string, key: string, fallback = false) => {
+    const val = s[sec]?.[key];
+    if (val === undefined) return fallback;
+    return val === '1' || val.toLowerCase() === 'true';
+  };
+  const getInt = (sec: string, key: string, fallback = 0) => {
+    const parsed = Number.parseInt(s[sec]?.[key] ?? '', 10);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+  const getFloat = (sec: string, key: string, fallback = 0) => {
+    const parsed = Number.parseFloat(s[sec]?.[key] ?? '');
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+
+  const existingPw = (s['DMR Network']?.['Password'] || '').trim();
+  const rawType = (s['DMR Network']?.['Type'] || 'Direct').trim();
+  const rawDisplay = (s['General']?.['Display'] || 'None').trim();
+  const displayMode: 'None' | 'OLED' = rawDisplay.toLowerCase() === 'oled' ? 'OLED' : 'None';
+
+  return {
+    iniPath: MMDVM_INI_PATH,
+    callsign: s['General']?.['Callsign'] || 'N0CALL',
+    dmrId: getInt('General', 'Id', 1234567),
+    duplex: getBool('General', 'Duplex', false),
+    display: displayMode,
+    timeout: getInt('General', 'Timeout', 180),
+    rfModeHang: getInt('General', 'RFModeHang', 10),
+    rxFrequency: getInt('Modem', 'RXFrequency', 0) || getInt('Info', 'RXFrequency', 430000000),
+    txFrequency: getInt('Modem', 'TXFrequency', 0) || getInt('Info', 'TXFrequency', 430000000),
+    power: getInt('Info', 'Power', 1),
+    latitude: getFloat('Info', 'Latitude', 0),
+    longitude: getFloat('Info', 'Longitude', 0),
+    height: getInt('Info', 'Height', 0),
+    location: s['Info']?.['Location'] || '',
+    description: s['Info']?.['Description'] || '',
+    dmrColorCode: getInt('DMR', 'ColorCode', 1),
+    modes: {
+      dmr: getBool('DMR', 'Enable', false),
+      ysf: getBool('System Fusion', 'Enable', false),
+      dstar: getBool('D-Star', 'Enable', false),
+      nxdn: getBool('NXDN', 'Enable', false),
+      p25: getBool('P25', 'Enable', false),
+      dmrNetwork: getBool('DMR Network', 'Enable', false),
+      ysfNetwork: getBool('System Fusion Network', 'Enable', false),
+      dstarNetwork: getBool('D-Star Network', 'Enable', false),
+      nxdnNetwork: getBool('NXDN Network', 'Enable', false),
+      p25Network: getBool('P25 Network', 'Enable', false),
+    },
+    modem: {
+      protocol: (s['Modem']?.['Protocol'] || 'uart').toLowerCase() === 'i2c' ? 'i2c' : 'uart',
+      uartPort: s['Modem']?.['UARTPort'] || '/dev/ttyACM0',
+      uartSpeed: getInt('Modem', 'UARTSpeed', 115200),
+      rxInvert: getBool('Modem', 'RXInvert', false),
+      txInvert: getBool('Modem', 'TXInvert', false),
+      pttInvert: getBool('Modem', 'PTTInvert', false),
+      txDelay: getInt('Modem', 'TXDelay', 100),
+      rxOffset: getInt('Modem', 'RXOffset', 0),
+      txOffset: getInt('Modem', 'TXOffset', 0),
+      dmrDelay: getInt('Modem', 'DMRDelay', 0),
+      rxLevel: getInt('Modem', 'RXLevel', 50),
+      txLevel: getInt('Modem', 'TXLevel', 50),
+      rfLevel: getInt('Modem', 'RFLevel', 100),
+    },
+    oled: {
+      type: Math.max(0, Math.min(6, getInt('OLED', 'Type', 3))),
+      brightness: Math.max(0, Math.min(255, getInt('OLED', 'Brightness', 0))),
+      invert: getBool('OLED', 'Invert', false),
+      scroll: getBool('OLED', 'Scroll', true),
+      rotate: getBool('OLED', 'Rotate', false),
+      logoScreensaver: getBool('OLED', 'LogoScreensaver', true),
+    },
+    dmrNetwork: {
+      type: rawType.toLowerCase() === 'gateway' ? 'Gateway' : 'Direct',
+      remoteAddress: s['DMR Network']?.['RemoteAddress'] || '3102.master.brandmeister.network',
+      remotePort: getInt('DMR Network', 'RemotePort', 62031),
+      localPort: getInt('DMR Network', 'LocalPort', 62032),
+      jitter: getInt('DMR Network', 'Jitter', 360),
+      slot1: getBool('DMR Network', 'Slot1', false),
+      slot2: getBool('DMR Network', 'Slot2', true),
+      hasPassword: existingPw.length > 0,
+    },
+    rawIni: maskIniSecrets(rawIni),
+  };
+}
+
+function sanitizeIniString(value: unknown, maxLen: number): string {
+  return String(value ?? '')
+    .replace(/[\r\n]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function validateAndWriteConfig(body: Record<string, unknown>) {
+  const callsign = sanitizeIniString(body.callsign, 12).toUpperCase();
+  if (!CALLSIGN_RE.test(callsign)) {
+    throw new Error('Callsign must be 3-12 characters (A-Z, 0-9, /, -).');
+  }
+  const dmrId = Number(body.dmrId);
+  if (!Number.isInteger(dmrId) || dmrId < 1 || dmrId > 16777215) {
+    throw new Error('DMR ID must be an integer between 1 and 16777215.');
+  }
+  const rxFrequency = Number(body.rxFrequency);
+  const txFrequency = Number(body.txFrequency);
+  if (!Number.isInteger(rxFrequency) || rxFrequency < 50_000_000 || rxFrequency > 1_300_000_000) {
+    throw new Error('RX Frequency must be in Hz between 50,000,000 and 1,300,000,000.');
+  }
+  if (!Number.isInteger(txFrequency) || txFrequency < 50_000_000 || txFrequency > 1_300_000_000) {
+    throw new Error('TX Frequency must be in Hz between 50,000,000 and 1,300,000,000.');
+  }
+  const latitude = Number(body.latitude);
+  const longitude = Number(body.longitude);
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+    throw new Error('Latitude must be between -90 and 90.');
+  }
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    throw new Error('Longitude must be between -180 and 180.');
+  }
+  const timeout = Math.max(0, Math.min(3600, Math.round(Number(body.timeout ?? 180))));
+  const rfModeHang = Math.max(0, Math.min(120, Math.round(Number(body.rfModeHang ?? 10))));
+  const power = Math.max(0, Math.min(100, Math.round(Number(body.power ?? 1))));
+  const height = Math.max(-500, Math.min(10000, Math.round(Number(body.height ?? 0))));
+  const dmrColorCode = Math.max(0, Math.min(15, Math.round(Number(body.dmrColorCode ?? 1))));
+  const duplex = Boolean(body.duplex);
+  const location = sanitizeIniString(body.location, 64);
+  const description = sanitizeIniString(body.description, 80);
+
+  const modes = (body.modes && typeof body.modes === 'object' ? body.modes : {}) as Record<string, unknown>;
+  const modemRaw = (body.modem && typeof body.modem === 'object' ? body.modem : {}) as Record<string, unknown>;
+  const oledRaw = (body.oled && typeof body.oled === 'object' ? body.oled : {}) as Record<string, unknown>;
+  const dmrNetRaw = (body.dmrNetwork && typeof body.dmrNetwork === 'object' ? body.dmrNetwork : {}) as Record<string, unknown>;
+
+  const displayMode = String(body.display ?? 'None').trim().toLowerCase() === 'oled' ? 'OLED' : 'None';
+  const oledType = Math.max(0, Math.min(6, Math.round(Number(oledRaw.type ?? 3))));
+  const oledBrightness = Math.max(0, Math.min(255, Math.round(Number(oledRaw.brightness ?? 0))));
+
+  const protocol = String(modemRaw.protocol ?? 'uart').toLowerCase();
+  if (protocol !== 'uart' && protocol !== 'i2c') {
+    throw new Error('Modem protocol must be either uart or i2c.');
+  }
+  const uartPort = sanitizeIniString(modemRaw.uartPort ?? '/dev/ttyACM0', 185);
+  if (!UART_PORT_RE.test(uartPort) || uartPort.includes('..')) {
+    throw new Error('Modem UART Port must be a valid Linux device path under /dev/ (e.g. /dev/ttyACM0).');
+  }
+  const uartSpeed = Number(modemRaw.uartSpeed ?? 115200);
+  if (!ALLOWED_BAUD_RATES.has(uartSpeed)) {
+    throw new Error('Unsupported UART baud rate.');
+  }
+  const txDelay = Math.max(0, Math.min(1000, Math.round(Number(modemRaw.txDelay ?? 100))));
+  const rxOffset = Math.max(-2000, Math.min(2000, Math.round(Number(modemRaw.rxOffset ?? 0))));
+  const txOffset = Math.max(-2000, Math.min(2000, Math.round(Number(modemRaw.txOffset ?? 0))));
+  const dmrDelay = Math.max(0, Math.min(200, Math.round(Number(modemRaw.dmrDelay ?? 0))));
+  const rxLevel = Math.max(0, Math.min(100, Math.round(Number(modemRaw.rxLevel ?? 50))));
+  const txLevel = Math.max(0, Math.min(100, Math.round(Number(modemRaw.txLevel ?? 50))));
+  const rfLevel = Math.max(0, Math.min(100, Math.round(Number(modemRaw.rfLevel ?? 100))));
+
+  const dmrNetType = String(dmrNetRaw.type ?? 'Direct').toLowerCase() === 'gateway' ? 'Gateway' : 'Direct';
+  const remoteAddress = sanitizeIniString(dmrNetRaw.remoteAddress ?? '3102.master.brandmeister.network', 128);
+  if (!HOST_RE.test(remoteAddress)) {
+    throw new Error('BrandMeister / DMR Network address must be a valid hostname or IPv4 address.');
+  }
+  const remotePort = Math.max(1, Math.min(65535, Math.round(Number(dmrNetRaw.remotePort ?? 62031))));
+  const localPort = Math.max(1, Math.min(65535, Math.round(Number(dmrNetRaw.localPort ?? 62032))));
+  const jitter = Math.max(0, Math.min(2000, Math.round(Number(dmrNetRaw.jitter ?? 360))));
+  const clearPassword = Boolean(dmrNetRaw.clearPassword);
+  const incomingPassword =
+    typeof dmrNetRaw.password === 'string'
+      ? dmrNetRaw.password.replace(/[\r\n]/g, '').slice(0, 128)
+      : '';
+
+  const dmrNetworkUpdates: Record<string, string> = {
+    Enable: modes.dmrNetwork ? '1' : '0',
+    Type: dmrNetType,
+    RemoteAddress: remoteAddress,
+    RemotePort: String(remotePort),
+    LocalPort: String(localPort),
+    Jitter: String(jitter),
+    Slot1: dmrNetRaw.slot1 === false ? '0' : '1',
+    Slot2: dmrNetRaw.slot2 === false ? '0' : '1',
+  };
+  if (clearPassword) {
+    dmrNetworkUpdates.Password = '';
+  } else if (incomingPassword.length > 0) {
+    dmrNetworkUpdates.Password = incomingPassword;
+  }
+
+  const updates: Record<string, Record<string, string>> = {
+    General: {
+      Callsign: callsign,
+      Id: String(dmrId),
+      Duplex: duplex ? '1' : '0',
+      Display: displayMode,
+      Timeout: String(timeout),
+      RFModeHang: String(rfModeHang),
+    },
+    Info: {
+      RXFrequency: String(rxFrequency),
+      TXFrequency: String(txFrequency),
+      Power: String(power),
+      Latitude: latitude.toFixed(4),
+      Longitude: longitude.toFixed(4),
+      Height: String(height),
+      Location: location,
+      Description: description,
+    },
+    Modem: {
+      Protocol: protocol,
+      UARTPort: uartPort,
+      UARTSpeed: String(uartSpeed),
+      RXFrequency: String(rxFrequency),
+      TXFrequency: String(txFrequency),
+      RXInvert: modemRaw.rxInvert ? '1' : '0',
+      TXInvert: modemRaw.txInvert ? '1' : '0',
+      PTTInvert: modemRaw.pttInvert ? '1' : '0',
+      TXDelay: String(txDelay),
+      RXOffset: String(rxOffset),
+      TXOffset: String(txOffset),
+      DMRDelay: String(dmrDelay),
+      RXLevel: String(rxLevel),
+      TXLevel: String(txLevel),
+      RFLevel: String(rfLevel),
+    },
+    OLED: {
+      Type: String(oledType),
+      Brightness: String(oledBrightness),
+      Invert: oledRaw.invert ? '1' : '0',
+      Scroll: oledRaw.scroll === false ? '0' : '1',
+      Rotate: oledRaw.rotate ? '1' : '0',
+      LogoScreensaver: oledRaw.logoScreensaver === false ? '0' : '1',
+    },
+    DMR: {
+      Enable: modes.dmr ? '1' : '0',
+      ColorCode: String(dmrColorCode),
+    },
+    'System Fusion': { Enable: modes.ysf ? '1' : '0' },
+    'D-Star': { Enable: modes.dstar ? '1' : '0' },
+    NXDN: { Enable: modes.nxdn ? '1' : '0' },
+    P25: { Enable: modes.p25 ? '1' : '0' },
+    'DMR Network': dmrNetworkUpdates,
+    'System Fusion Network': { Enable: modes.ysfNetwork ? '1' : '0' },
+    'D-Star Network': { Enable: modes.dstarNetwork ? '1' : '0' },
+    'NXDN Network': { Enable: modes.nxdnNetwork ? '1' : '0' },
+    'P25 Network': { Enable: modes.p25Network ? '1' : '0' },
+  };
+
+  const lines = fs.readFileSync(MMDVM_INI_PATH, 'utf-8').split(/\r?\n/);
+  let currentSection: string | null = null;
+  const applied: Record<string, Set<string>> = {};
+  for (const sec of Object.keys(updates)) applied[sec] = new Set();
+  const output: string[] = [];
+
+  const flushMissing = (sec: string | null) => {
+    if (sec && updates[sec]) {
+      for (const [k, v] of Object.entries(updates[sec])) {
+        if (!applied[sec].has(k)) {
+          output.push(`${k}=${v}`);
+          applied[sec].add(k);
+        }
+      }
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      flushMissing(currentSection);
+      currentSection = trimmed.slice(1, -1).trim();
+      output.push(line);
+      continue;
+    }
+    if (currentSection && updates[currentSection] && line.includes('=') && !trimmed.startsWith('#') && !trimmed.startsWith(';')) {
+      const key = line.slice(0, line.indexOf('=')).trim();
+      if (key in updates[currentSection]) {
+        output.push(`${key}=${updates[currentSection][key]}`);
+        applied[currentSection].add(key);
+        continue;
+      }
+    }
+    output.push(line);
+  }
+  flushMissing(currentSection);
+
+  for (const [sec, kv] of Object.entries(updates)) {
+    if (applied[sec].size === 0) {
+      output.push('', `[${sec}]`);
+      for (const [k, v] of Object.entries(kv)) {
+        output.push(`${k}=${v}`);
+      }
+    }
+  }
+
+  fs.writeFileSync(MMDVM_INI_PATH, output.join('\n').replace(/\n*$/, '\n'), 'utf-8');
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Mode Bridge Config & Process Management (CrossMode.ini)
+// ---------------------------------------------------------------------------
+const mockBridgeRunning: Record<CrossModeBridgeId, boolean> = {
+  ysf2dmr: false,
+  dmr2ysf: false,
+  ysf2p25: false,
+  ysf2nxdn: false,
+  dmr2nxdn: false,
+};
+
+async function querySystemdUnit(unit: string): Promise<{ running: boolean; state: string; rawStatus: string }> {
+  if (!ALLOWED_SYSTEMD_UNITS.has(unit)) {
+    throw new Error(`Unsupported systemd unit: ${unit}`);
+  }
+  const { stdout, stderr } = await execFileAsync(
+    'systemctl',
+    ['show', unit, '--property=ActiveState,SubState', '--no-pager'],
+    { timeout: 5000 },
+  );
+  const raw = (stdout || stderr).trim();
+  const props: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const idx = line.indexOf('=');
+    if (idx > 0) props[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+  }
+  const activeState = (props.ActiveState || '').toLowerCase();
+  const subState = (props.SubState || '').toLowerCase();
+  const running = activeState === 'active';
+  const state = running
+    ? 'RUNNING'
+    : activeState === 'inactive' || activeState === 'deactivating' || activeState === 'failed'
+      ? 'STOPPED'
+      : 'UNKNOWN';
+  return {
+    running,
+    state,
+    rawStatus: activeState ? `${activeState} (${subState})` : raw,
+  };
+}
+
+async function runSystemctlControl(action: 'start' | 'stop' | 'restart', unit: string): Promise<string> {
+  if (!ALLOWED_ACTIONS.has(action)) {
+    throw new Error('Unsupported systemd action');
+  }
+  if (!ALLOWED_SYSTEMD_UNITS.has(unit)) {
+    throw new Error(`Unsupported systemd unit: ${unit}`);
+  }
+  const isRoot = typeof process.geteuid === 'function' && process.geteuid() === 0;
+  const cmd = isRoot ? 'systemctl' : 'sudo';
+  const args = isRoot ? [action, unit] : ['-n', '/usr/bin/systemctl', action, unit];
+  const { stdout, stderr } = await execFileAsync(cmd, args, { timeout: 15_000 });
+  return (stdout || stderr).trim();
+}
+
+async function getBridgeStatus(bridge: CrossModeBridgeId) {
+  if (MOCK_MODE) {
+    const running = mockBridgeRunning[bridge];
+    return { program: bridge, running, state: running ? 'RUNNING' : 'STOPPED' };
+  }
+  try {
+    const result = await querySystemdUnit(`${bridge}.service`);
+    return { program: bridge, running: result.running, state: result.state };
+  } catch {
+    return { program: bridge, running: false, state: 'UNAVAILABLE' };
+  }
+}
+
+async function controlBridgeService(bridge: CrossModeBridgeId, action: 'start' | 'stop' | 'restart') {
+  if (MOCK_MODE) {
+    mockBridgeRunning[bridge] = action !== 'stop';
+    appendLogLineAndBroadcast(
+      `I: ${formatMmdvmTimestamp()} systemctl ${action} ${bridge}.service: ${action === 'stop' ? 'stopped' : 'running'} (MOCK_MODE)`,
+    );
+    return getBridgeStatus(bridge);
+  }
+  await runSystemctlControl(action, `${bridge}.service`);
+  return getBridgeStatus(bridge);
+}
+
+async function readCrossModeFromDisk() {
+  if (!fs.existsSync(CROSSMODE_INI_PATH)) {
+    throw new Error(`CrossMode.ini not found at ${CROSSMODE_INI_PATH}`);
+  }
+  const rawIni = fs.readFileSync(CROSSMODE_INI_PATH, 'utf-8');
+  const s = parseIniToSections(rawIni);
+
+  const getBool = (sec: string, key: string, fallback = false) => {
+    const val = s[sec]?.[key];
+    if (val === undefined) return fallback;
+    return val === '1' || val.toLowerCase() === 'true';
+  };
+  const getInt = (sec: string, key: string, fallback = 0) => {
+    const parsed = Number.parseInt(s[sec]?.[key] ?? '', 10);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+
+  const processes: Record<string, { program: CrossModeBridgeId; running: boolean; state: string }> = {};
+  for (const b of ALLOWED_BRIDGES) {
+    processes[b] = await getBridgeStatus(b);
+  }
+
+  return {
+    iniPath: CROSSMODE_INI_PATH,
+    ysf2dmr: {
+      enable: getBool('YSF2DMR', 'Enable', false),
+      startupDstId: getInt('YSF2DMR', 'StartupDstId', 91),
+      startupPC: getBool('YSF2DMR', 'StartupPC', false),
+      dmrNetworkAddress: s['YSF2DMR']?.['DMRNetworkAddress'] || '3102.master.brandmeister.network',
+      dmrNetworkPort: getInt('YSF2DMR', 'DMRNetworkPort', 62031),
+      dmrNetworkLocal: getInt('YSF2DMR', 'DMRNetworkLocal', 62036),
+      enableWiresX: getBool('YSF2DMR', 'EnableWiresX', true),
+      dropDynamicGroups: getBool('YSF2DMR', 'DropDynamicGroups', true),
+      hasPassword: (s['YSF2DMR']?.['DMRPassword'] || '').trim().length > 0,
+    },
+    dmr2ysf: {
+      enable: getBool('DMR2YSF', 'Enable', false),
+      defaultTG: getInt('DMR2YSF', 'DefaultTG', 70001),
+      ysfStartupHost: s['DMR2YSF']?.['YSFStartupHost'] || '',
+      ysfNetworkAddress: s['DMR2YSF']?.['YSFNetworkAddress'] || '127.0.0.1',
+      ysfNetworkPort: getInt('DMR2YSF', 'YSFNetworkPort', 42000),
+      ysfLocalPort: getInt('DMR2YSF', 'YSFLocalPort', 42013),
+    },
+    ysf2p25: {
+      enable: getBool('YSF2P25', 'Enable', false),
+      startupDstId: getInt('YSF2P25', 'StartupDstId', 10200),
+      p25NetworkAddress: s['YSF2P25']?.['P25NetworkAddress'] || '127.0.0.1',
+      p25NetworkPort: getInt('YSF2P25', 'P25NetworkPort', 42020),
+      p25LocalPort: getInt('YSF2P25', 'P25LocalPort', 42014),
+    },
+    ysf2nxdn: {
+      enable: getBool('YSF2NXDN', 'Enable', false),
+      startupDstId: getInt('YSF2NXDN', 'StartupDstId', 65000),
+      nxdnNetworkAddress: s['YSF2NXDN']?.['NXDNNetworkAddress'] || '127.0.0.1',
+      nxdnNetworkPort: getInt('YSF2NXDN', 'NXDNNetworkPort', 14021),
+      nxdnLocalPort: getInt('YSF2NXDN', 'NXDNLocalPort', 42015),
+    },
+    dmr2nxdn: {
+      enable: getBool('DMR2NXDN', 'Enable', false),
+      defaultTG: getInt('DMR2NXDN', 'DefaultTG', 65000),
+      startupDstId: getInt('DMR2NXDN', 'StartupDstId', 65000),
+      nxdnNetworkAddress: s['DMR2NXDN']?.['NXDNNetworkAddress'] || '127.0.0.1',
+      nxdnNetworkPort: getInt('DMR2NXDN', 'NXDNNetworkPort', 14021),
+      nxdnLocalPort: getInt('DMR2NXDN', 'NXDNLocalPort', 14022),
+    },
+    processes,
+    rawIni: maskIniSecrets(rawIni),
+  };
+}
+
+function validateHost(raw: unknown, label: string): string {
+  const cleaned = sanitizeIniString(raw, 128);
+  if (!HOST_RE.test(cleaned)) {
+    throw new Error(`${label} must be a valid hostname or IPv4 address.`);
+  }
+  return cleaned;
+}
+
+function clampPort(raw: unknown, fallback: number): number {
+  const n = Math.round(Number(raw ?? fallback));
+  if (!Number.isFinite(n) || n < 1 || n > 65535) return fallback;
+  return n;
+}
+
+function validateAndWriteCrossMode(body: Record<string, unknown>) {
+  const y2d = (body.ysf2dmr || {}) as Record<string, unknown>;
+  const d2y = (body.dmr2ysf || {}) as Record<string, unknown>;
+  const y2p = (body.ysf2p25 || {}) as Record<string, unknown>;
+  const y2n = (body.ysf2nxdn || {}) as Record<string, unknown>;
+  const d2n = (body.dmr2nxdn || {}) as Record<string, unknown>;
+
+  const ysf2dmrUpdates: Record<string, string> = {
+    Enable: y2d.enable ? '1' : '0',
+    StartupDstId: String(Math.max(1, Math.min(16777215, Math.round(Number(y2d.startupDstId ?? 91))))),
+    StartupPC: y2d.startupPC ? '1' : '0',
+    DMRNetworkAddress: validateHost(y2d.dmrNetworkAddress ?? '3102.master.brandmeister.network', 'YSF2DMR Master address'),
+    DMRNetworkPort: String(clampPort(y2d.dmrNetworkPort, 62031)),
+    DMRNetworkLocal: String(clampPort(y2d.dmrNetworkLocal, 62036)),
+    EnableWiresX: y2d.enableWiresX === false ? '0' : '1',
+    DropDynamicGroups: y2d.dropDynamicGroups === false ? '0' : '1',
+  };
+  if (y2d.clearPassword) {
+    ysf2dmrUpdates.DMRPassword = '';
+  } else if (typeof y2d.dmrPassword === 'string' && y2d.dmrPassword.length > 0) {
+    ysf2dmrUpdates.DMRPassword = y2d.dmrPassword.replace(/[\r\n]/g, '').slice(0, 128);
+  }
+
+  const updates: Record<string, Record<string, string>> = {
+    YSF2DMR: ysf2dmrUpdates,
+    DMR2YSF: {
+      Enable: d2y.enable ? '1' : '0',
+      DefaultTG: String(Math.max(1, Math.min(16777215, Math.round(Number(d2y.defaultTG ?? 70001))))),
+      YSFStartupHost: sanitizeIniString(d2y.ysfStartupHost ?? 'US-AmericaLink', 64),
+      YSFNetworkAddress: validateHost(d2y.ysfNetworkAddress ?? 'americalink.ysfreflector.de', 'DMR2YSF Reflector address'),
+      YSFNetworkPort: String(clampPort(d2y.ysfNetworkPort, 42000)),
+      YSFLocalPort: String(clampPort(d2y.ysfLocalPort, 42013)),
+    },
+    YSF2P25: {
+      Enable: y2p.enable ? '1' : '0',
+      StartupDstId: String(Math.max(1, Math.min(65535, Math.round(Number(y2p.startupDstId ?? 10200))))),
+      P25NetworkAddress: validateHost(y2p.p25NetworkAddress ?? '127.0.0.1', 'YSF2P25 Gateway address'),
+      P25NetworkPort: String(clampPort(y2p.p25NetworkPort, 42020)),
+      P25LocalPort: String(clampPort(y2p.p25LocalPort, 42014)),
+    },
+    YSF2NXDN: {
+      Enable: y2n.enable ? '1' : '0',
+      StartupDstId: String(Math.max(1, Math.min(65535, Math.round(Number(y2n.startupDstId ?? 65000))))),
+      NXDNNetworkAddress: validateHost(y2n.nxdnNetworkAddress ?? '127.0.0.1', 'YSF2NXDN Gateway address'),
+      NXDNNetworkPort: String(clampPort(y2n.nxdnNetworkPort, 14021)),
+      NXDNLocalPort: String(clampPort(y2n.nxdnLocalPort, 42015)),
+    },
+    DMR2NXDN: {
+      Enable: d2n.enable ? '1' : '0',
+      DefaultTG: String(Math.max(1, Math.min(16777215, Math.round(Number(d2n.defaultTG ?? 65000))))),
+      StartupDstId: String(Math.max(1, Math.min(65535, Math.round(Number(d2n.startupDstId ?? 65000))))),
+      NXDNNetworkAddress: validateHost(d2n.nxdnNetworkAddress ?? '127.0.0.1', 'DMR2NXDN Gateway address'),
+      NXDNNetworkPort: String(clampPort(d2n.nxdnNetworkPort, 14021)),
+      NXDNLocalPort: String(clampPort(d2n.nxdnLocalPort, 14022)),
+    },
+  };
+
+  const lines = fs.readFileSync(CROSSMODE_INI_PATH, 'utf-8').split(/\r?\n/);
+  let currentSection: string | null = null;
+  const applied: Record<string, Set<string>> = {};
+  for (const sec of Object.keys(updates)) applied[sec] = new Set();
+  const output: string[] = [];
+
+  const flushMissing = (sec: string | null) => {
+    if (sec && updates[sec]) {
+      for (const [k, v] of Object.entries(updates[sec])) {
+        if (!applied[sec].has(k)) {
+          output.push(`${k}=${v}`);
+          applied[sec].add(k);
+        }
+      }
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      flushMissing(currentSection);
+      currentSection = trimmed.slice(1, -1).trim();
+      output.push(line);
+      continue;
+    }
+    if (currentSection && updates[currentSection] && line.includes('=') && !trimmed.startsWith('#') && !trimmed.startsWith(';')) {
+      const key = line.slice(0, line.indexOf('=')).trim();
+      if (key in updates[currentSection]) {
+        output.push(`${key}=${updates[currentSection][key]}`);
+        applied[currentSection].add(key);
+        continue;
+      }
+    }
+    output.push(line);
+  }
+  flushMissing(currentSection);
+
+  fs.writeFileSync(CROSSMODE_INI_PATH, output.join('\n').replace(/\n*$/, '\n'), 'utf-8');
+  return {
+    ysf2dmr: Boolean(y2d.enable),
+    dmr2ysf: Boolean(d2y.enable),
+    ysf2p25: Boolean(y2p.enable),
+    ysf2nxdn: Boolean(y2n.enable),
+    dmr2nxdn: Boolean(d2n.enable),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Digital Mode Talkgroup / Reflector Connections (DMR, YSF, D-Star, P25, NXDN)
+// ---------------------------------------------------------------------------
+const connectionUpdatedAt: Record<DigitalModeId, string | null> = {
+  dmr: null,
+  ysf: null,
+  dstar: null,
+  p25: null,
+  nxdn: null,
+};
+
+function patchIniFilePreservingComments(
+  iniPath: string,
+  updates: Record<string, Record<string, string>>,
+  createIfMissing = false,
+) {
+  if (!fs.existsSync(iniPath)) {
+    if (!createIfMissing) {
+      throw new Error(`Configuration file not found: ${path.basename(iniPath)}`);
+    }
+    const created: string[] = [];
+    for (const [sec, kv] of Object.entries(updates)) {
+      created.push(`[${sec}]`);
+      for (const [k, v] of Object.entries(kv)) {
+        created.push(`${k}=${v}`);
+      }
+      created.push('');
+    }
+    fs.writeFileSync(iniPath, created.join('\n'), 'utf-8');
+    return;
+  }
+
+  const lines = fs.readFileSync(iniPath, 'utf-8').split(/\r?\n/);
+  let currentSection: string | null = null;
+  const applied: Record<string, Set<string>> = {};
+  for (const sec of Object.keys(updates)) applied[sec] = new Set();
+  const output: string[] = [];
+
+  const flushMissing = (sec: string | null) => {
+    if (sec && updates[sec]) {
+      for (const [k, v] of Object.entries(updates[sec])) {
+        if (!applied[sec].has(k)) {
+          output.push(`${k}=${v}`);
+          applied[sec].add(k);
+        }
+      }
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      flushMissing(currentSection);
+      currentSection = trimmed.slice(1, -1).trim();
+      output.push(line);
+      continue;
+    }
+    if (
+      currentSection &&
+      updates[currentSection] &&
+      line.includes('=') &&
+      !trimmed.startsWith('#') &&
+      !trimmed.startsWith(';')
+    ) {
+      const key = line.slice(0, line.indexOf('=')).trim();
+      if (key in updates[currentSection]) {
+        output.push(`${key}=${updates[currentSection][key]}`);
+        applied[currentSection].add(key);
+        continue;
+      }
+    }
+    output.push(line);
+  }
+  flushMissing(currentSection);
+
+  for (const [sec, kv] of Object.entries(updates)) {
+    if (applied[sec].size === 0) {
+      output.push('', `[${sec}]`);
+      for (const [k, v] of Object.entries(kv)) {
+        output.push(`${k}=${v}`);
+      }
+    }
+  }
+
+  fs.writeFileSync(iniPath, output.join('\n').replace(/\n*$/, '\n'), 'utf-8');
+}
+
+function parseDmrOptionsLink(optionsRaw: string): { target: string; slot: 1 | 2 } | null {
+  const m = optionsRaw.match(/(?:^|;)\s*TS([12])_1=(\d{1,8})\s*(?:;|$)/i);
+  if (!m) return null;
+  return {
+    slot: m[1] === '1' ? 1 : 2,
+    target: m[2],
+  };
+}
+
+function updateDmrOptionsLink(existingOptions: string, tg: number | null, slot: 1 | 2): string {
+  const tokens = existingOptions
+    .split(';')
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0 && !/^TS[12]_1=/i.test(t));
+  if (tg !== null) {
+    tokens.push(`TS${slot}_1=${tg}`);
+  }
+  return tokens.length > 0 ? `${tokens.join(';')};` : '';
+}
+
+async function isUnitRunningSafe(unit: string): Promise<boolean> {
+  if (MOCK_MODE) return mockRunning;
+  try {
+    const result = await querySystemdUnit(unit);
+    return result.running;
+  } catch {
+    return false;
+  }
+}
+
+async function restartUnitIfAvailable(unit: string): Promise<void> {
+  if (MOCK_MODE) return;
+  try {
+    await runSystemctlControl('restart', unit);
+  } catch {
+    // Allow saving target even if the gateway service is not installed/running yet
+  }
+}
+
+async function readModeConnections() {
+  const cfgDir = path.dirname(MMDVM_INI_PATH);
+  const ysfIniPath = path.join(cfgDir, 'YSFGateway.ini');
+  const p25IniPath = path.join(cfgDir, 'P25Gateway.ini');
+  const nxdnIniPath = path.join(cfgDir, 'NXDNGateway.ini');
+  const dstarIniPath = path.join(cfgDir, 'DStarReflector.ini');
+
+  const readSectionKey = (filePath: string, section: string, key: string): string => {
+    if (!fs.existsSync(filePath)) return '';
+    const parsed = parseIniToSections(fs.readFileSync(filePath, 'utf-8'));
+    return (parsed[section]?.[key] || '').trim();
+  };
+
+  const mmdvmSections = fs.existsSync(MMDVM_INI_PATH)
+    ? parseIniToSections(fs.readFileSync(MMDVM_INI_PATH, 'utf-8'))
+    : {};
+  const dmrOptions = (mmdvmSections['DMR Network']?.['Options'] || '').trim();
+  const dmrLink = parseDmrOptionsLink(dmrOptions);
+  const defaultSlot: 1 | 2 = (mmdvmSections['General']?.['Duplex'] || '0').trim() === '1' ? 1 : 2;
+
+  const ysfTarget = readSectionKey(ysfIniPath, 'Network', 'Startup');
+  const p25Target = readSectionKey(p25IniPath, 'Network', 'Startup');
+  const nxdnTarget = readSectionKey(nxdnIniPath, 'Network', 'Startup');
+  const dstarTarget = readSectionKey(dstarIniPath, 'Network', 'Startup');
+
+  const [mmdvmRunning, ysfRunning, p25Running, nxdnRunning] = await Promise.all([
+    isUnitRunningSafe(MMDVM_SERVICE),
+    isUnitRunningSafe('ysfgateway.service'),
+    isUnitRunningSafe('p25gateway.service'),
+    isUnitRunningSafe('nxdngateway.service'),
+  ]);
+
+  return {
+    modes: {
+      dmr: {
+        mode: 'dmr' as const,
+        label: 'DMR',
+        target: dmrLink?.target || '',
+        connected: Boolean(dmrLink),
+        slot: dmrLink?.slot ?? defaultSlot,
+        service: MMDVM_SERVICE,
+        serviceRunning: mmdvmRunning,
+        configFile: path.basename(MMDVM_INI_PATH),
+        updatedAt: connectionUpdatedAt.dmr,
+      },
+      ysf: {
+        mode: 'ysf' as const,
+        label: 'YSF',
+        target: ysfTarget,
+        connected: ysfTarget.length > 0,
+        service: 'ysfgateway.service',
+        serviceRunning: ysfRunning,
+        configFile: 'YSFGateway.ini',
+        updatedAt: connectionUpdatedAt.ysf,
+      },
+      dstar: {
+        mode: 'dstar' as const,
+        label: 'D-Star',
+        target: dstarTarget,
+        connected: dstarTarget.length > 0,
+        service: MMDVM_SERVICE,
+        serviceRunning: mmdvmRunning,
+        configFile: 'DStarReflector.ini',
+        updatedAt: connectionUpdatedAt.dstar,
+      },
+      p25: {
+        mode: 'p25' as const,
+        label: 'P25',
+        target: p25Target,
+        connected: p25Target.length > 0,
+        service: 'p25gateway.service',
+        serviceRunning: p25Running,
+        configFile: 'P25Gateway.ini',
+        updatedAt: connectionUpdatedAt.p25,
+      },
+      nxdn: {
+        mode: 'nxdn' as const,
+        label: 'NXDN',
+        target: nxdnTarget,
+        connected: nxdnTarget.length > 0,
+        service: 'nxdngateway.service',
+        serviceRunning: nxdnRunning,
+        configFile: 'NXDNGateway.ini',
+        updatedAt: connectionUpdatedAt.nxdn,
+      },
+    },
+    mockMode: MOCK_MODE,
+  };
+}
+
+async function applyModeConnection(mode: DigitalModeId, rawTarget: string | null, rawSlot?: unknown) {
+  const cfgDir = path.dirname(MMDVM_INI_PATH);
+  const ts = formatMmdvmTimestamp();
+
+  if (mode === 'dmr') {
+    const slot: 1 | 2 = Number(rawSlot) === 1 ? 1 : 2;
+    const mmdvmSections = fs.existsSync(MMDVM_INI_PATH)
+      ? parseIniToSections(fs.readFileSync(MMDVM_INI_PATH, 'utf-8'))
+      : {};
+    const existingOptions = (mmdvmSections['DMR Network']?.['Options'] || '').trim();
+
+    if (rawTarget === null) {
+      const nextOptions = updateDmrOptionsLink(existingOptions, null, slot);
+      patchIniFilePreservingComments(MMDVM_INI_PATH, { 'DMR Network': { Options: nextOptions } });
+      await restartUnitIfAvailable(MMDVM_SERVICE);
+      connectionUpdatedAt.dmr = new Date().toISOString();
+      if (MOCK_MODE) {
+        appendLogLineAndBroadcast(`M: ${ts} DMR Slot ${slot}, unlinked static talkgroup (Options cleared)`);
+      }
+      return { message: 'Unlinked DMR static talkgroup.' };
+    }
+
+    const cleaned = sanitizeIniString(rawTarget, 12);
+    if (!/^\d+$/.test(cleaned)) {
+      throw new Error('DMR Talkgroup must be a numeric TG ID (1–16777215).');
+    }
+    const tgNum = Number.parseInt(cleaned, 10);
+    if (!Number.isInteger(tgNum) || tgNum < 1 || tgNum > 16777215) {
+      throw new Error('DMR Talkgroup must be between 1 and 16777215.');
+    }
+    const nextOptions = updateDmrOptionsLink(existingOptions, tgNum, slot);
+    patchIniFilePreservingComments(MMDVM_INI_PATH, { 'DMR Network': { Options: nextOptions } });
+    await restartUnitIfAvailable(MMDVM_SERVICE);
+    connectionUpdatedAt.dmr = new Date().toISOString();
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(`M: ${ts} DMR Slot ${slot}, linked static talkgroup TG ${tgNum} via MMDVM.ini`);
+    }
+    return { message: `Linked DMR Slot ${slot} to TG ${tgNum}.` };
+  }
+
+  if (mode === 'ysf') {
+    const ysfPath = path.join(cfgDir, 'YSFGateway.ini');
+    if (rawTarget === null) {
+      patchIniFilePreservingComments(ysfPath, { Network: { Startup: '' } });
+      await restartUnitIfAvailable('ysfgateway.service');
+      connectionUpdatedAt.ysf = new Date().toISOString();
+      if (MOCK_MODE) {
+        appendLogLineAndBroadcast(`M: ${ts} YSFGateway, unlinked from YSF reflector`);
+      }
+      return { message: 'Unlinked YSF reflector.' };
+    }
+    const room = sanitizeIniString(rawTarget, 32);
+    if (!YSF_ROOM_RE.test(room)) {
+      throw new Error('YSF room/reflector must be 1–32 characters (letters, digits, spaces, ., _, -).');
+    }
+    patchIniFilePreservingComments(ysfPath, { Network: { Startup: room } });
+    await restartUnitIfAvailable('ysfgateway.service');
+    connectionUpdatedAt.ysf = new Date().toISOString();
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(`M: ${ts} YSFGateway, linked to ${room}`);
+    }
+    return { message: `Linked YSFGateway to ${room}.` };
+  }
+
+  if (mode === 'dstar') {
+    const dstarPath = path.join(cfgDir, 'DStarReflector.ini');
+    if (rawTarget === null) {
+      if (fs.existsSync(dstarPath)) {
+        patchIniFilePreservingComments(dstarPath, { Network: { Startup: '' } }, true);
+      }
+      connectionUpdatedAt.dstar = new Date().toISOString();
+      if (MOCK_MODE) {
+        appendLogLineAndBroadcast(`M: ${ts} D-Star, unlinked reflector`);
+      }
+      return { message: 'Unlinked D-Star reflector.' };
+    }
+    const reflector = sanitizeIniString(rawTarget, 10).toUpperCase().replace(/\s+/g, '');
+    if (!DSTAR_REFLECTOR_RE.test(reflector)) {
+      throw new Error('D-Star reflector must match REF/XRF/DCS/XLX + 3 digits + module letter (e.g. REF030C).');
+    }
+    patchIniFilePreservingComments(dstarPath, { Network: { Startup: reflector } }, true);
+    connectionUpdatedAt.dstar = new Date().toISOString();
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(`M: ${ts} D-Star, linked to reflector ${reflector}`);
+    }
+    return { message: `Linked D-Star reflector to ${reflector}.` };
+  }
+
+  if (mode === 'p25') {
+    const p25Path = path.join(cfgDir, 'P25Gateway.ini');
+    if (rawTarget === null) {
+      patchIniFilePreservingComments(p25Path, { Network: { Startup: '' } });
+      await restartUnitIfAvailable('p25gateway.service');
+      connectionUpdatedAt.p25 = new Date().toISOString();
+      if (MOCK_MODE) {
+        appendLogLineAndBroadcast(`M: ${ts} P25Gateway, unlinked from P25 talkgroup`);
+      }
+      return { message: 'Unlinked P25 talkgroup.' };
+    }
+    const cleaned = sanitizeIniString(rawTarget, 8);
+    if (!/^\d+$/.test(cleaned)) {
+      throw new Error('P25 Talkgroup must be a numeric TG ID (1–65535).');
+    }
+    const tgNum = Number.parseInt(cleaned, 10);
+    if (!Number.isInteger(tgNum) || tgNum < 1 || tgNum > 65535) {
+      throw new Error('P25 Talkgroup must be between 1 and 65535.');
+    }
+    patchIniFilePreservingComments(p25Path, { Network: { Startup: String(tgNum) } });
+    await restartUnitIfAvailable('p25gateway.service');
+    connectionUpdatedAt.p25 = new Date().toISOString();
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(`M: ${ts} P25Gateway, linked to TG ${tgNum}`);
+    }
+    return { message: `Linked P25Gateway to TG ${tgNum}.` };
+  }
+
+  // NXDN
+  const nxdnPath = path.join(cfgDir, 'NXDNGateway.ini');
+  if (rawTarget === null) {
+    patchIniFilePreservingComments(nxdnPath, { Network: { Startup: '' } });
+    await restartUnitIfAvailable('nxdngateway.service');
+    connectionUpdatedAt.nxdn = new Date().toISOString();
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(`M: ${ts} NXDNGateway, unlinked from NXDN talkgroup`);
+    }
+    return { message: 'Unlinked NXDN talkgroup.' };
+  }
+  const cleaned = sanitizeIniString(rawTarget, 8);
+  if (!/^\d+$/.test(cleaned)) {
+    throw new Error('NXDN Talkgroup must be a numeric TG ID (1–65535).');
+  }
+  const tgNum = Number.parseInt(cleaned, 10);
+  if (!Number.isInteger(tgNum) || tgNum < 1 || tgNum > 65535) {
+    throw new Error('NXDN Talkgroup must be between 1 and 65535.');
+  }
+  patchIniFilePreservingComments(nxdnPath, { Network: { Startup: String(tgNum) } });
+  await restartUnitIfAvailable('nxdngateway.service');
+  connectionUpdatedAt.nxdn = new Date().toISOString();
+  if (MOCK_MODE) {
+    appendLogLineAndBroadcast(`M: ${ts} NXDNGateway, linked to TG ${tgNum}`);
+  }
+  return { message: `Linked NXDNGateway to TG ${tgNum}.` };
+}
+
+// ---------------------------------------------------------------------------
+// Log File Management, Mock Runtime & SSE Broadcast
+// ---------------------------------------------------------------------------
+function getTodayLogPath(): string {
+  fs.mkdirSync(MMDVM_LOG_DIR, { recursive: true });
+  const dateStr = new Date().toISOString().slice(0, 10);
+  const dailyPath = path.join(MMDVM_LOG_DIR, `MMDVM-${dateStr}.log`);
+  if (fs.existsSync(dailyPath) && fs.statSync(dailyPath).size > 0) {
+    return dailyPath;
+  }
+  if (fs.existsSync(MMDVM_STDOUT_LOG) && fs.statSync(MMDVM_STDOUT_LOG).size > 0) {
+    return MMDVM_STDOUT_LOG;
+  }
+  return dailyPath;
+}
+
+function formatMmdvmTimestamp(date = new Date()): string {
+  const iso = date.toISOString(); // 2026-12-09T23:00:01.123Z
+  return `${iso.slice(0, 10)} ${iso.slice(11, 23)}`;
+}
+
+let mockRunning = true;
+let mockStartedAt = Date.now();
+let activeTransmission: HeardEntry | null = null;
+const sseClients = new Set<Response>();
+
+function broadcastSse(payload: unknown) {
+  const data = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(data);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function appendLogLineAndBroadcast(line: string) {
+  const logPath = getTodayLogPath();
+  fs.appendFileSync(logPath, `${line}\n`, 'utf-8');
+  const parsed = parseMmdvmLine(line);
+  if (parsed) {
+    if (parsed.status === 'transmitting') {
+      activeTransmission = parsed;
+    } else if (activeTransmission && activeTransmission.callsign === parsed.callsign) {
+      activeTransmission = null;
+    }
+  }
+  broadcastSse({
+    type: 'line',
+    rawLine: line,
+    entry: parsed,
+    activeTransmission,
+  });
+}
+
+function readRecentEntries(limit = 100) {
+  const logPath = getTodayLogPath();
+  if (!fs.existsSync(logPath)) {
+    return { entries: [] as HeardEntry[], rawLines: [] as string[], activeTransmission: null as HeardEntry | null };
+  }
+  const rawAll = fs.readFileSync(logPath, 'utf-8').split(/\r?\n/).filter(Boolean);
+  const entries: HeardEntry[] = [];
+  let active: HeardEntry | null = null;
+
+  for (const line of rawAll.slice(-800)) {
+    const parsed = parseMmdvmLine(line);
+    if (!parsed) continue;
+    if (parsed.status === 'transmitting') {
+      active = parsed;
+    } else {
+      entries.push(parsed);
+      if (active && active.callsign === parsed.callsign) {
+        active = null;
+      }
+    }
+  }
+  entries.reverse();
+  return {
+    entries: entries.slice(0, limit),
+    rawLines: rawAll.slice(-150),
+    activeTransmission: active ?? activeTransmission,
+  };
+}
+
+async function getServiceStatus() {
+  if (MOCK_MODE) {
+    return {
+      program: MMDVM_SERVICE,
+      state: mockRunning ? 'RUNNING' : 'STOPPED',
+      running: mockRunning,
+      uptimeSeconds: mockRunning ? Math.floor((Date.now() - mockStartedAt) / 1000) : 0,
+      mockMode: true,
+      logFile: getTodayLogPath(),
+      iniPath: MMDVM_INI_PATH,
+      activeTransmission,
+    };
+  }
+  try {
+    const result = await querySystemdUnit(MMDVM_SERVICE);
+    return {
+      program: MMDVM_SERVICE,
+      state: result.state,
+      running: result.running,
+      rawStatus: result.rawStatus,
+      mockMode: false,
+      logFile: getTodayLogPath(),
+      iniPath: MMDVM_INI_PATH,
+      activeTransmission,
+    };
+  } catch {
+    return {
+      program: MMDVM_SERVICE,
+      state: 'UNAVAILABLE',
+      running: false,
+      rawStatus: 'systemctl not found (set MOCK_MODE=true for local simulation)',
+      mockMode: false,
+      logFile: getTodayLogPath(),
+      iniPath: MMDVM_INI_PATH,
+      activeTransmission: null,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Controller-Agent (Push/Pull) Fleet Architecture Engine
+// ---------------------------------------------------------------------------
+type FleetRole = 'standalone' | 'controller' | 'agent';
+type FleetCommandType = 'ping' | 'service_action' | 'tg_connect' | 'tg_disconnect' | 'config_sync';
+type FleetCommandStatus = 'queued' | 'dispatched' | 'completed' | 'failed' | 'rejected';
+
+const ALLOWED_FLEET_ROLES = new Set<string>(['standalone', 'controller', 'agent']);
+const ALLOWED_FLEET_COMMANDS = new Set<string>(['ping', 'service_action', 'tg_connect', 'tg_disconnect', 'config_sync']);
+
+interface AgentPermissions {
+  allowServiceControl: boolean;
+  allowTgControl: boolean;
+  allowConfigPush: boolean;
+}
+
+interface StoredAgentRecord {
+  id: string;
+  name: string;
+  notes: string;
+  tokenHash: string;
+  tokenPrefix: string;
+  createdAt: string;
+  lastSeenAt: string | null;
+  pollIntervalSec: number;
+  telemetry: Record<string, unknown> | null;
+}
+
+interface StoredFleetCommand {
+  id: string;
+  agentId: string;
+  agentName: string;
+  type: FleetCommandType;
+  payload: Record<string, unknown>;
+  status: FleetCommandStatus;
+  result: string | null;
+  createdAt: string;
+  dispatchedAt: string | null;
+  completedAt: string | null;
+}
+
+interface StoredFleetAudit {
+  id: string;
+  timestamp: string;
+  actor: 'controller' | 'agent';
+  agentName: string;
+  summary: string;
+  outcome: 'ok' | 'warn' | 'error';
+}
+
+interface FleetStore {
+  role: FleetRole;
+  controller: {
+    agents: StoredAgentRecord[];
+    commands: StoredFleetCommand[];
+  };
+  agent: {
+    controllerUrl: string;
+    agentName: string;
+    token: string;
+    tokenPrefix: string;
+    pollIntervalSec: number;
+    permissions: AgentPermissions;
+  };
+  auditLog: StoredFleetAudit[];
+}
+
+interface CommandAck {
+  id: string;
+  status: 'completed' | 'failed' | 'rejected';
+  result: string;
+  completedAt: string;
+}
+
+const agentRuntime = {
+  syncState: 'idle' as 'idle' | 'syncing' | 'connected' | 'error',
+  lastSyncAt: null as string | null,
+  lastAttemptMs: 0,
+  lastError: null as string | null,
+  controllerTime: null as string | null,
+  commandsExecuted: 0,
+  pendingAcks: [] as CommandAck[],
+  inFlight: false,
+};
+
+function defaultFleetStore(): FleetStore {
+  return {
+    role: 'standalone',
+    controller: { agents: [], commands: [] },
+    agent: {
+      controllerUrl: '',
+      agentName: os.hostname().slice(0, 48) || 'multistar-agent',
+      token: '',
+      tokenPrefix: '',
+      pollIntervalSec: 15,
+      permissions: {
+        allowServiceControl: true,
+        allowTgControl: true,
+        allowConfigPush: false,
+      },
+    },
+    auditLog: [],
+  };
+}
+
+function loadFleetStore(): FleetStore {
+  const base = defaultFleetStore();
+  if (!fs.existsSync(FLEET_CONFIG_PATH)) return base;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(FLEET_CONFIG_PATH, 'utf-8')) as Partial<FleetStore>;
+    const role: FleetRole = ALLOWED_FLEET_ROLES.has(String(parsed.role || ''))
+      ? (parsed.role as FleetRole)
+      : 'standalone';
+    return {
+      role,
+      controller: {
+        agents: Array.isArray(parsed.controller?.agents) ? parsed.controller.agents : [],
+        commands: Array.isArray(parsed.controller?.commands) ? parsed.controller.commands : [],
+      },
+      agent: {
+        controllerUrl: typeof parsed.agent?.controllerUrl === 'string' ? parsed.agent.controllerUrl : '',
+        agentName:
+          typeof parsed.agent?.agentName === 'string' && parsed.agent.agentName.trim()
+            ? parsed.agent.agentName.trim().slice(0, 48)
+            : base.agent.agentName,
+        token: typeof parsed.agent?.token === 'string' ? parsed.agent.token : '',
+        tokenPrefix: typeof parsed.agent?.tokenPrefix === 'string' ? parsed.agent.tokenPrefix : '',
+        pollIntervalSec: Math.max(5, Math.min(300, Math.round(Number(parsed.agent?.pollIntervalSec ?? 15)) || 15)),
+        permissions: {
+          allowServiceControl: parsed.agent?.permissions?.allowServiceControl !== false,
+          allowTgControl: parsed.agent?.permissions?.allowTgControl !== false,
+          allowConfigPush: Boolean(parsed.agent?.permissions?.allowConfigPush),
+        },
+      },
+      auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog.slice(0, 60) : [],
+    };
+  } catch {
+    return base;
+  }
+}
+
+function saveFleetStore(store: FleetStore) {
+  fs.mkdirSync(path.dirname(FLEET_CONFIG_PATH), { recursive: true });
+  const tmpPath = `${FLEET_CONFIG_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(store, null, 2)}\n`, { encoding: 'utf-8', mode: 0o600 });
+  fs.renameSync(tmpPath, FLEET_CONFIG_PATH);
+}
+
+function hashPairingToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function constantTimeTokenMatches(rawToken: string, expectedHexHash: string): boolean {
+  if (!rawToken || !expectedHexHash || expectedHexHash.length !== 64) return false;
+  const incoming = Buffer.from(hashPairingToken(rawToken), 'hex');
+  const expected = Buffer.from(expectedHexHash, 'hex');
+  if (incoming.length !== expected.length) return false;
+  return crypto.timingSafeEqual(incoming, expected);
+}
+
+function generatePairingToken(): { token: string; hash: string; prefix: string } {
+  const token = `msc_${crypto.randomBytes(28).toString('base64url')}`;
+  return {
+    token,
+    hash: hashPairingToken(token),
+    prefix: token.slice(0, 12),
+  };
+}
+
+function validateControllerUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Controller URL must be a valid http:// or https:// address.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Controller URL must use http:// or https://.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host.startsWith('fe80:')
+  ) {
+    throw new Error('Controller URL points to a blocked link-local or metadata host.');
+  }
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`.replace(/\/+$/, '');
+}
+
+function appendFleetAudit(
+  store: FleetStore,
+  actor: 'controller' | 'agent',
+  agentName: string,
+  summary: string,
+  outcome: 'ok' | 'warn' | 'error' = 'ok',
+) {
+  store.auditLog.unshift({
+    id: `aud_${crypto.randomBytes(6).toString('hex')}`,
+    timestamp: new Date().toISOString(),
+    actor,
+    agentName: agentName.slice(0, 64),
+    summary: summary.slice(0, 220),
+    outcome,
+  });
+  store.auditLog = store.auditLog.slice(0, 60);
+}
+
+function isAgentOnline(agent: StoredAgentRecord): boolean {
+  if (!agent.lastSeenAt) return false;
+  const ageSec = (Date.now() - Date.parse(agent.lastSeenAt)) / 1000;
+  const threshold = Math.max(45, (agent.pollIntervalSec || 15) * 3);
+  return Number.isFinite(ageSec) && ageSec <= threshold;
+}
+
+function buildFleetStatusResponse(store: FleetStore) {
+  return {
+    role: store.role,
+    hostname: os.hostname(),
+    mockMode: MOCK_MODE,
+    controller: {
+      agents: store.controller.agents.map((a) => ({
+        id: a.id,
+        name: a.name,
+        notes: a.notes,
+        tokenPrefix: a.tokenPrefix,
+        createdAt: a.createdAt,
+        lastSeenAt: a.lastSeenAt,
+        pollIntervalSec: a.pollIntervalSec,
+        online: isAgentOnline(a),
+        queuedCommandCount: store.controller.commands.filter(
+          (c) => c.agentId === a.id && (c.status === 'queued' || c.status === 'dispatched'),
+        ).length,
+        telemetry: a.telemetry,
+      })),
+      commands: store.controller.commands.slice(0, 80),
+    },
+    agent: {
+      controllerUrl: store.agent.controllerUrl,
+      agentName: store.agent.agentName,
+      hasToken: store.agent.token.length > 0,
+      tokenPrefix: store.agent.tokenPrefix,
+      pollIntervalSec: store.agent.pollIntervalSec,
+      permissions: store.agent.permissions,
+      syncState: agentRuntime.syncState,
+      lastSyncAt: agentRuntime.lastSyncAt,
+      lastError: agentRuntime.lastError,
+      controllerTime: agentRuntime.controllerTime,
+      commandsExecuted: agentRuntime.commandsExecuted,
+    },
+    auditLog: store.auditLog,
+  };
+}
+
+async function performLocalServiceAction(action: 'start' | 'stop' | 'restart') {
+  if (MOCK_MODE) {
+    if (action === 'start') {
+      mockRunning = true;
+      mockStartedAt = Date.now();
+      appendLogLineAndBroadcast(`I: ${formatMmdvmTimestamp()} systemctl start ${MMDVM_SERVICE}: started (MOCK_MODE)`);
+    } else if (action === 'stop') {
+      mockRunning = false;
+      activeTransmission = null;
+      appendLogLineAndBroadcast(`I: ${formatMmdvmTimestamp()} systemctl stop ${MMDVM_SERVICE}: stopped (MOCK_MODE)`);
+    } else {
+      mockRunning = true;
+      mockStartedAt = Date.now();
+      activeTransmission = null;
+      appendLogLineAndBroadcast(`I: ${formatMmdvmTimestamp()} systemctl restart ${MMDVM_SERVICE}: restarted (MOCK_MODE)`);
+    }
+    const status = await getServiceStatus();
+    broadcastSse({ type: 'heartbeat', status });
+    return { status, output: '' };
+  }
+  const output = await runSystemctlControl(action, MMDVM_SERVICE);
+  const status = await getServiceStatus();
+  broadcastSse({ type: 'heartbeat', status });
+  return { status, output };
+}
+
+async function buildLocalTelemetrySnapshot(permissions: AgentPermissions) {
+  const cfg = readConfigFromDisk();
+  const status = await getServiceStatus();
+  const connRes = await readModeConnections();
+  const recent = readRecentEntries(10);
+  const activeModes = [
+    cfg.modes.dmr && 'DMR',
+    cfg.modes.ysf && 'YSF',
+    cfg.modes.dstar && 'D-Star',
+    cfg.modes.p25 && 'P25',
+    cfg.modes.nxdn && 'NXDN',
+  ].filter(Boolean) as string[];
+
+  return {
+    hostname: os.hostname(),
+    platform: `${process.platform} ${process.arch}`,
+    callsign: cfg.callsign,
+    dmrId: cfg.dmrId,
+    rxFrequency: cfg.rxFrequency,
+    txFrequency: cfg.txFrequency,
+    duplex: cfg.duplex,
+    uartPort: cfg.modem.uartPort,
+    display: cfg.display,
+    serviceRunning: status.running,
+    serviceState: status.state,
+    uptimeSeconds: status.uptimeSeconds ?? 0,
+    activeModes,
+    connections: {
+      dmr: { target: connRes.modes.dmr.target, connected: connRes.modes.dmr.connected, slot: connRes.modes.dmr.slot },
+      ysf: { target: connRes.modes.ysf.target, connected: connRes.modes.ysf.connected },
+      dstar: { target: connRes.modes.dstar.target, connected: connRes.modes.dstar.connected },
+      p25: { target: connRes.modes.p25.target, connected: connRes.modes.p25.connected },
+      nxdn: { target: connRes.modes.nxdn.target, connected: connRes.modes.nxdn.connected },
+    },
+    activeTransmission: status.activeTransmission,
+    recentHeard: recent.entries.slice(0, 8),
+    permissions,
+    capturedAt: new Date().toISOString(),
+  };
+}
+
+async function executePulledCommandLocally(
+  cmd: { id: string; type: FleetCommandType; payload: Record<string, unknown> },
+  permissions: AgentPermissions,
+): Promise<CommandAck> {
+  const completedAt = new Date().toISOString();
+  try {
+    if (cmd.type === 'ping') {
+      return { id: cmd.id, status: 'completed', result: 'Pong · telemetry refreshed', completedAt };
+    }
+    if (cmd.type === 'service_action') {
+      if (!permissions.allowServiceControl) {
+        return {
+          id: cmd.id,
+          status: 'rejected',
+          result: 'Blocked by local Agent permission (allowServiceControl=false)',
+          completedAt,
+        };
+      }
+      const action = String(cmd.payload?.action || '').toLowerCase();
+      if (!ALLOWED_ACTIONS.has(action)) {
+        return { id: cmd.id, status: 'failed', result: 'Unsupported service action', completedAt };
+      }
+      await performLocalServiceAction(action as 'start' | 'stop' | 'restart');
+      return { id: cmd.id, status: 'completed', result: `MMDVMHost ${action} completed`, completedAt };
+    }
+    if (cmd.type === 'tg_connect') {
+      if (!permissions.allowTgControl) {
+        return {
+          id: cmd.id,
+          status: 'rejected',
+          result: 'Blocked by local Agent permission (allowTgControl=false)',
+          completedAt,
+        };
+      }
+      const mode = String(cmd.payload?.mode || '').toLowerCase();
+      if (!ALLOWED_DIGITAL_MODE_SET.has(mode)) {
+        return { id: cmd.id, status: 'failed', result: 'Unsupported digital mode', completedAt };
+      }
+      const target = String(cmd.payload?.target || '').trim();
+      const outcome = await applyModeConnection(mode as DigitalModeId, target, cmd.payload?.slot);
+      return { id: cmd.id, status: 'completed', result: outcome.message, completedAt };
+    }
+    if (cmd.type === 'tg_disconnect') {
+      if (!permissions.allowTgControl) {
+        return {
+          id: cmd.id,
+          status: 'rejected',
+          result: 'Blocked by local Agent permission (allowTgControl=false)',
+          completedAt,
+        };
+      }
+      const mode = String(cmd.payload?.mode || '').toLowerCase();
+      if (!ALLOWED_DIGITAL_MODE_SET.has(mode)) {
+        return { id: cmd.id, status: 'failed', result: 'Unsupported digital mode', completedAt };
+      }
+      const outcome = await applyModeConnection(mode as DigitalModeId, null, cmd.payload?.slot);
+      return { id: cmd.id, status: 'completed', result: outcome.message, completedAt };
+    }
+    if (cmd.type === 'config_sync') {
+      if (!permissions.allowConfigPush) {
+        return {
+          id: cmd.id,
+          status: 'rejected',
+          result: 'Blocked by local Agent permission (allowConfigPush=false)',
+          completedAt,
+        };
+      }
+      const current = readConfigFromDisk();
+      const patch = (cmd.payload || {}) as Record<string, unknown>;
+      const merged = {
+        ...current,
+        callsign: typeof patch.callsign === 'string' && patch.callsign.trim() ? patch.callsign : current.callsign,
+        dmrId: Number.isInteger(Number(patch.dmrId)) && Number(patch.dmrId) > 0 ? Number(patch.dmrId) : current.dmrId,
+        dmrColorCode:
+          Number.isInteger(Number(patch.dmrColorCode)) ? Number(patch.dmrColorCode) : current.dmrColorCode,
+        modes:
+          patch.modes && typeof patch.modes === 'object'
+            ? { ...current.modes, ...(patch.modes as Record<string, boolean>) }
+            : current.modes,
+      };
+      validateAndWriteConfig(merged);
+      await performLocalServiceAction('restart');
+      return {
+        id: cmd.id,
+        status: 'completed',
+        result: `Applied Controller config snapshot (Callsign=${merged.callsign}) & restarted MMDVMHost`,
+        completedAt,
+      };
+    }
+    return { id: cmd.id, status: 'failed', result: 'Unknown command type', completedAt };
+  } catch (err) {
+    return {
+      id: cmd.id,
+      status: 'failed',
+      result: err instanceof Error ? err.message : 'Command execution failed',
+      completedAt,
+    };
+  }
+}
+
+async function runAgentPushPullCycle(): Promise<{ ok: boolean; error?: string; pulledCount: number }> {
+  if (agentRuntime.inFlight) {
+    return { ok: true, pulledCount: 0 };
+  }
+  const store = loadFleetStore();
+  if (store.role !== 'agent') {
+    agentRuntime.syncState = 'idle';
+    return { ok: false, error: 'Host role is not set to Agent.', pulledCount: 0 };
+  }
+  if (!store.agent.controllerUrl || !store.agent.token) {
+    agentRuntime.syncState = 'idle';
+    agentRuntime.lastError = 'Controller URL and pairing token are required.';
+    return { ok: false, error: agentRuntime.lastError, pulledCount: 0 };
+  }
+
+  let safeUrl: string;
+  try {
+    safeUrl = validateControllerUrl(store.agent.controllerUrl);
+  } catch (err) {
+    agentRuntime.syncState = 'error';
+    agentRuntime.lastError = err instanceof Error ? err.message : 'Invalid Controller URL';
+    return { ok: false, error: agentRuntime.lastError, pulledCount: 0 };
+  }
+
+  agentRuntime.inFlight = true;
+  agentRuntime.syncState = 'syncing';
+  agentRuntime.lastAttemptMs = Date.now();
+
+  try {
+    const telemetry = await buildLocalTelemetrySnapshot(store.agent.permissions);
+    const acksToSend = [...agentRuntime.pendingAcks];
+    const response = await fetch(`${safeUrl}/api/fleet/push-pull`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${store.agent.token}`,
+      },
+      body: JSON.stringify({
+        agentName: store.agent.agentName,
+        pollIntervalSec: store.agent.pollIntervalSec,
+        telemetry,
+        commandAcks: acksToSend,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!response.ok) {
+      throw new Error(String(data.detail || `Controller returned HTTP ${response.status}`));
+    }
+
+    // Clear sent acks once Controller accepted them
+    if (acksToSend.length > 0) {
+      const sentIds = new Set(acksToSend.map((a) => a.id));
+      agentRuntime.pendingAcks = agentRuntime.pendingAcks.filter((a) => !sentIds.has(a.id));
+    }
+
+    agentRuntime.syncState = 'connected';
+    agentRuntime.lastSyncAt = new Date().toISOString();
+    agentRuntime.lastError = null;
+    agentRuntime.controllerTime = typeof data.controllerTime === 'string' ? data.controllerTime : null;
+
+    const pulled = Array.isArray(data.commands) ? data.commands : [];
+    const freshAcks: CommandAck[] = [];
+    for (const rawCmd of pulled) {
+      const cmd = rawCmd as { id?: string; type?: string; payload?: Record<string, unknown> };
+      if (!cmd.id || !cmd.type || !ALLOWED_FLEET_COMMANDS.has(cmd.type)) continue;
+      const ack = await executePulledCommandLocally(
+        { id: cmd.id, type: cmd.type as FleetCommandType, payload: cmd.payload || {} },
+        store.agent.permissions,
+      );
+      freshAcks.push(ack);
+      agentRuntime.commandsExecuted += 1;
+      appendFleetAudit(
+        store,
+        'agent',
+        store.agent.agentName,
+        `Executed ${cmd.type}: ${ack.result}`,
+        ack.status === 'completed' ? 'ok' : ack.status === 'rejected' ? 'warn' : 'error',
+      );
+    }
+
+    if (freshAcks.length > 0) {
+      agentRuntime.pendingAcks.push(...freshAcks);
+      saveFleetStore(store);
+
+      // Immediately push updated telemetry & command receipts back to Controller
+      try {
+        const refreshedTelemetry = await buildLocalTelemetrySnapshot(store.agent.permissions);
+        const followUp = await fetch(`${safeUrl}/api/fleet/push-pull`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${store.agent.token}`,
+          },
+          body: JSON.stringify({
+            agentName: store.agent.agentName,
+            pollIntervalSec: store.agent.pollIntervalSec,
+            telemetry: refreshedTelemetry,
+            commandAcks: freshAcks,
+          }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (followUp.ok) {
+          const ackIds = new Set(freshAcks.map((a) => a.id));
+          agentRuntime.pendingAcks = agentRuntime.pendingAcks.filter((a) => !ackIds.has(a.id));
+          agentRuntime.lastSyncAt = new Date().toISOString();
+        }
+      } catch {
+        // Keep acks queued for the next periodic sync cycle
+      }
+    }
+
+    return { ok: true, pulledCount: pulled.length };
+  } catch (err) {
+    agentRuntime.syncState = 'error';
+    agentRuntime.lastError = err instanceof Error ? err.message : 'Unable to reach Controller';
+    return { ok: false, error: agentRuntime.lastError, pulledCount: 0 };
+  } finally {
+    agentRuntime.inFlight = false;
+  }
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '256kb' }));
+
+  // 1. Service Status
+  app.get('/api/status', async (_req: Request, res: Response) => {
+    res.json(await getServiceStatus());
+  });
+
+  // 2. Recent Last Heard & Raw Log lines
+  app.get('/api/logs/recent', (req: Request, res: Response) => {
+    const limit = Math.max(1, Math.min(250, Number(req.query.limit) || 100));
+    const snapshot = readRecentEntries(limit);
+    res.json({
+      ...snapshot,
+      logFile: getTodayLogPath(),
+    });
+  });
+
+  // 3. Real-time Server-Sent Events (SSE) Log Stream
+  app.get('/api/logs/stream', async (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const snapshot = readRecentEntries(100);
+    const status = await getServiceStatus();
+    res.write(
+      `data: ${JSON.stringify({
+        type: 'snapshot',
+        entries: snapshot.entries,
+        rawLines: snapshot.rawLines,
+        activeTransmission: snapshot.activeTransmission,
+        status,
+      })}\n\n`,
+    );
+
+    sseClients.add(res);
+
+    const heartbeat = setInterval(async () => {
+      try {
+        const currentStatus = await getServiceStatus();
+        res.write(`data: ${JSON.stringify({ type: 'heartbeat', status: currentStatus })}\n\n`);
+      } catch {
+        clearInterval(heartbeat);
+        sseClients.delete(res);
+      }
+    }, 8000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    });
+  });
+
+  // 4. Read MMDVM.ini
+  app.get('/api/config', (_req: Request, res: Response) => {
+    try {
+      res.json(readConfigFromDisk());
+    } catch (err) {
+      res.status(404).json({ detail: err instanceof Error ? err.message : 'Unable to read MMDVM.ini' });
+    }
+  });
+
+  // 5. Write MMDVM.ini
+  app.put('/api/config', (req: Request, res: Response) => {
+    try {
+      validateAndWriteConfig(req.body || {});
+      const updated = readConfigFromDisk();
+      if (MOCK_MODE) {
+        appendLogLineAndBroadcast(
+          `I: ${formatMmdvmTimestamp()} Configuration saved to ${path.basename(MMDVM_INI_PATH)} (Callsign=${updated.callsign}, ID=${updated.dmrId})`,
+        );
+      }
+      res.json({ ok: true, config: updated });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Invalid MMDVM.ini configuration' });
+    }
+  });
+
+  // 5b. Scan attached USB / UART serial modem devices (pure filesystem, no shell commands)
+  const readSysfsText = (filePath: string): string | null => {
+    try {
+      const raw = fs.readFileSync(filePath, 'utf-8').replace(/[\x00-\x1f\x7f]/g, '').trim();
+      return raw ? raw.slice(0, 80) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const lookupUsbSysfsMetadata = (devName: string): { manufacturer: string | null; product: string | null } => {
+    if (!SERIAL_DEV_NAME_RE.test(devName)) {
+      return { manufacturer: null, product: null };
+    }
+    const sysDevice = path.join('/sys/class/tty', devName, 'device');
+    let resolvedSys: string;
+    try {
+      resolvedSys = fs.realpathSync(sysDevice);
+    } catch {
+      return { manufacturer: null, product: null };
+    }
+    const candidates = [path.dirname(resolvedSys), path.dirname(path.dirname(resolvedSys))];
+    for (const candidate of candidates) {
+      const manufacturer = readSysfsText(path.join(candidate, 'manufacturer'));
+      const product = readSysfsText(path.join(candidate, 'product'));
+      if (manufacturer || product) {
+        return { manufacturer, product };
+      }
+    }
+    return { manufacturer: null, product: null };
+  };
+
+  app.get('/api/modem/devices', (_req: Request, res: Response) => {
+    const byIdMap = new Map<string, string>();
+    const byIdDir = '/dev/serial/by-id';
+    let serial0Target: string | null = null;
+
+    try {
+      if (fs.existsSync('/dev/serial0')) {
+        const resolved = fs.realpathSync('/dev/serial0');
+        if (path.dirname(resolved) === '/dev' && SERIAL_DEV_NAME_RE.test(path.basename(resolved))) {
+          serial0Target = resolved;
+        }
+      }
+    } catch {
+      serial0Target = null;
+    }
+
+    try {
+      if (fs.existsSync(byIdDir)) {
+        for (const name of fs.readdirSync(byIdDir).sort()) {
+          const fullById = path.join(byIdDir, name);
+          try {
+            const resolved = fs.realpathSync(fullById);
+            if (path.dirname(resolved) === '/dev' && SERIAL_DEV_NAME_RE.test(path.basename(resolved))) {
+              byIdMap.set(resolved, fullById);
+            }
+          } catch {
+            // Skip broken symlinks
+          }
+        }
+      }
+    } catch {
+      // /dev/serial/by-id unavailable
+    }
+
+    const devices: Array<{
+      path: string;
+      byIdPath: string | null;
+      label: string;
+      manufacturer: string | null;
+      product: string | null;
+      accessible: boolean;
+      simulated: boolean;
+    }> = [];
+
+    try {
+      if (fs.existsSync('/dev')) {
+        for (const name of fs.readdirSync('/dev').sort()) {
+          if (!SERIAL_DEV_NAME_RE.test(name)) continue;
+          const devPath = `/dev/${name}`;
+          const { manufacturer, product } = lookupUsbSysfsMetadata(name);
+          const isPiGpioUart = serial0Target === devPath;
+          const byIdPath = byIdMap.get(devPath) ?? (isPiGpioUart ? '/dev/serial0' : null);
+
+          let label: string;
+          if (product && manufacturer) {
+            label = `${manufacturer} ${product}`;
+          } else if (product) {
+            label = product;
+          } else if (isPiGpioUart) {
+            label = `Raspberry Pi GPIO UART (${name} · GPIO 14/15)`;
+          } else if (byIdPath) {
+            label = path.basename(byIdPath).replace(/^usb-/, '').replace(/_/g, ' ');
+          } else if (name === 'ttyAMA10') {
+            label = 'Raspberry Pi 5 Debug UART (ttyAMA10 · not GPIO header)';
+          } else if (name.startsWith('ttyACM')) {
+            label = `USB CDC-ACM Modem (${name})`;
+          } else if (name.startsWith('ttyUSB')) {
+            label = `USB Serial Adapter (${name})`;
+          } else {
+            label = `GPIO / UART Serial Device (${name})`;
+          }
+
+          let accessible = false;
+          try {
+            fs.accessSync(devPath, fs.constants.R_OK | fs.constants.W_OK);
+            accessible = true;
+          } catch {
+            accessible = false;
+          }
+
+          devices.push({
+            path: devPath,
+            byIdPath,
+            label,
+            manufacturer: manufacturer ?? (isPiGpioUart ? 'Raspberry Pi GPIO' : null),
+            product: product ?? (isPiGpioUart ? 'PL011 Hardware UART' : null),
+            accessible,
+            simulated: false,
+          });
+        }
+      }
+    } catch {
+      // Unable to enumerate /dev
+    }
+
+    if (devices.length === 0 && MOCK_MODE) {
+      devices.push(
+        {
+          path: '/dev/ttyACM0',
+          byIdPath: '/dev/serial/by-id/usb-STMicroelectronics_MMDVM_HS_ZUMspot-if00',
+          label: 'ZUM Radio ZUMspot-USB (Simulated)',
+          manufacturer: 'ZUM Radio / STMicroelectronics',
+          product: 'ZUMspot-USB ADF7021',
+          accessible: true,
+          simulated: true,
+        },
+        {
+          path: '/dev/ttyAMA0',
+          byIdPath: '/dev/serial0',
+          label: 'Raspberry Pi GPIO UART (ttyAMA0 · GPIO 14/15 · Simulated)',
+          manufacturer: 'Raspberry Pi GPIO',
+          product: 'Generic MMDVM_HS Hat (Simplex / Duplex)',
+          accessible: true,
+          simulated: true,
+        },
+      );
+    }
+
+    const i2cDevices: Array<{ path: string; accessible: boolean; simulated: boolean }> = [];
+    try {
+      if (fs.existsSync('/dev')) {
+        for (const name of fs.readdirSync('/dev').sort()) {
+          if (!/^i2c-\d+$/.test(name)) continue;
+          const i2cPath = `/dev/${name}`;
+          let accessible = false;
+          try {
+            fs.accessSync(i2cPath, fs.constants.R_OK | fs.constants.W_OK);
+            accessible = true;
+          } catch {
+            accessible = false;
+          }
+          i2cDevices.push({ path: i2cPath, accessible, simulated: false });
+        }
+      }
+    } catch {
+      // Unable to enumerate /dev/i2c-*
+    }
+
+    if (i2cDevices.length === 0 && MOCK_MODE) {
+      i2cDevices.push({ path: '/dev/i2c-1', accessible: true, simulated: true });
+    }
+
+    res.json({
+      devices,
+      i2cDevices,
+      usbBusMounted: fs.existsSync('/dev/bus/usb'),
+      mockMode: MOCK_MODE,
+    });
+  });
+
+  // 6. Process Control via systemd / systemctl (start / stop / restart)
+  app.post('/api/service/:action', async (req: Request, res: Response) => {
+    const action = String(req.params.action || '').toLowerCase();
+    if (!ALLOWED_ACTIONS.has(action)) {
+      res.status(400).json({ detail: 'Unsupported action. Allowed: start, stop, restart.' });
+      return;
+    }
+
+    try {
+      const { status, output } = await performLocalServiceAction(action as 'start' | 'stop' | 'restart');
+      res.json({ ok: true, action, ...(output ? { output } : {}), status });
+    } catch (err) {
+      res.status(503).json({ detail: err instanceof Error ? err.message : 'systemctl command failed' });
+    }
+  });
+
+  // 7. Cross-Mode Configuration & Service Control
+  app.get('/api/crossmode', async (_req: Request, res: Response) => {
+    try {
+      res.json(await readCrossModeFromDisk());
+    } catch (err) {
+      res.status(404).json({ detail: err instanceof Error ? err.message : 'Unable to read CrossMode.ini' });
+    }
+  });
+
+  app.put('/api/crossmode', async (req: Request, res: Response) => {
+    try {
+      const desired = validateAndWriteCrossMode(req.body || {});
+      if (req.body?.syncServices) {
+        for (const bridge of ALLOWED_BRIDGES) {
+          await controlBridgeService(bridge, desired[bridge] ? 'restart' : 'stop');
+        }
+      } else if (MOCK_MODE) {
+        appendLogLineAndBroadcast(`I: ${formatMmdvmTimestamp()} Cross-Mode settings saved to CrossMode.ini`);
+      }
+      res.json({ ok: true, crossmode: await readCrossModeFromDisk() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Invalid CrossMode.ini configuration' });
+    }
+  });
+
+  app.post('/api/crossmode/:bridge/:action', async (req: Request, res: Response) => {
+    const bridge = String(req.params.bridge || '').toLowerCase();
+    const action = String(req.params.action || '').toLowerCase();
+    if (!ALLOWED_BRIDGE_SET.has(bridge)) {
+      res.status(400).json({ detail: 'Unsupported Cross-Mode bridge.' });
+      return;
+    }
+    if (!ALLOWED_ACTIONS.has(action)) {
+      res.status(400).json({ detail: 'Unsupported action. Allowed: start, stop, restart.' });
+      return;
+    }
+    try {
+      const processState = await controlBridgeService(
+        bridge as CrossModeBridgeId,
+        action as 'start' | 'stop' | 'restart',
+      );
+      res.json({
+        ok: true,
+        bridge,
+        action,
+        process: processState,
+        crossmode: await readCrossModeFromDisk(),
+      });
+    } catch (err) {
+      res.status(503).json({ detail: err instanceof Error ? err.message : 'Bridge systemctl action failed' });
+    }
+  });
+
+  // 7b. Digital Mode Talkgroup / Reflector Connections (DMR, YSF, D-Star, P25, NXDN)
+  app.get('/api/connections', async (_req: Request, res: Response) => {
+    try {
+      res.json(await readModeConnections());
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : 'Unable to read mode connections' });
+    }
+  });
+
+  app.post('/api/connections/:mode', async (req: Request, res: Response) => {
+    const mode = String(req.params.mode || '').toLowerCase();
+    if (!ALLOWED_DIGITAL_MODE_SET.has(mode)) {
+      res.status(400).json({ detail: 'Unsupported digital mode. Allowed: dmr, ysf, dstar, p25, nxdn.' });
+      return;
+    }
+    const target = typeof req.body?.target === 'string' ? req.body.target : String(req.body?.target ?? '');
+    if (!target.trim()) {
+      res.status(400).json({ detail: 'A talkgroup or reflector target is required.' });
+      return;
+    }
+    try {
+      const outcome = await applyModeConnection(mode as DigitalModeId, target, req.body?.slot);
+      res.json({ ok: true, message: outcome.message, connections: await readModeConnections() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to connect talkgroup' });
+    }
+  });
+
+  app.post('/api/connections/:mode/disconnect', async (req: Request, res: Response) => {
+    const mode = String(req.params.mode || '').toLowerCase();
+    if (!ALLOWED_DIGITAL_MODE_SET.has(mode)) {
+      res.status(400).json({ detail: 'Unsupported digital mode. Allowed: dmr, ysf, dstar, p25, nxdn.' });
+      return;
+    }
+    try {
+      const outcome = await applyModeConnection(mode as DigitalModeId, null, req.body?.slot);
+      res.json({ ok: true, message: outcome.message, connections: await readModeConnections() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to unlink talkgroup' });
+    }
+  });
+
+  // 7c. Controller-Agent (Push/Pull) Fleet Management & Sync Endpoints
+  app.get('/api/fleet/status', (_req: Request, res: Response) => {
+    const store = loadFleetStore();
+    res.json(buildFleetStatusResponse(store));
+  });
+
+  app.put('/api/fleet/role', (req: Request, res: Response) => {
+    const role = String(req.body?.role || '').toLowerCase();
+    if (!ALLOWED_FLEET_ROLES.has(role)) {
+      res.status(400).json({ detail: 'Role must be standalone, controller, or agent.' });
+      return;
+    }
+    const store = loadFleetStore();
+    store.role = role as FleetRole;
+    if (role !== 'agent') {
+      agentRuntime.syncState = 'idle';
+      agentRuntime.lastError = null;
+    }
+    appendFleetAudit(store, role === 'agent' ? 'agent' : 'controller', os.hostname(), `Switched host role to ${role}`, 'ok');
+    saveFleetStore(store);
+    res.json({ ok: true, fleet: buildFleetStatusResponse(store) });
+  });
+
+  app.post('/api/fleet/controller/agents', (req: Request, res: Response) => {
+    const name = sanitizeIniString(req.body?.name, 48);
+    const notes = sanitizeIniString(req.body?.notes ?? '', 120);
+    if (!name || name.length < 2) {
+      res.status(400).json({ detail: 'Agent name must be 2–48 characters.' });
+      return;
+    }
+    const store = loadFleetStore();
+    if (store.role !== 'controller') {
+      store.role = 'controller';
+    }
+    const { token, hash, prefix } = generatePairingToken();
+    const record: StoredAgentRecord = {
+      id: `agt_${crypto.randomBytes(6).toString('hex')}`,
+      name,
+      notes,
+      tokenHash: hash,
+      tokenPrefix: prefix,
+      createdAt: new Date().toISOString(),
+      lastSeenAt: null,
+      pollIntervalSec: 15,
+      telemetry: null,
+    };
+    store.controller.agents.unshift(record);
+    appendFleetAudit(store, 'controller', name, `Registered new Agent (${record.id})`, 'ok');
+    saveFleetStore(store);
+    res.status(201).json({
+      ok: true,
+      agentId: record.id,
+      agentName: record.name,
+      token,
+      tokenPrefix: prefix,
+      fleet: buildFleetStatusResponse(store),
+    });
+  });
+
+  app.post('/api/fleet/controller/agents/:agentId/rotate-token', (req: Request, res: Response) => {
+    const agentId = String(req.params.agentId || '');
+    const store = loadFleetStore();
+    const agent = store.controller.agents.find((a) => a.id === agentId);
+    if (!agent) {
+      res.status(404).json({ detail: 'Agent not found.' });
+      return;
+    }
+    const { token, hash, prefix } = generatePairingToken();
+    agent.tokenHash = hash;
+    agent.tokenPrefix = prefix;
+    appendFleetAudit(store, 'controller', agent.name, 'Rotated Agent pairing token', 'warn');
+    saveFleetStore(store);
+    res.json({
+      ok: true,
+      agentId: agent.id,
+      agentName: agent.name,
+      token,
+      tokenPrefix: prefix,
+      fleet: buildFleetStatusResponse(store),
+    });
+  });
+
+  app.delete('/api/fleet/controller/agents/:agentId', (req: Request, res: Response) => {
+    const agentId = String(req.params.agentId || '');
+    const store = loadFleetStore();
+    const existing = store.controller.agents.find((a) => a.id === agentId);
+    if (!existing) {
+      res.status(404).json({ detail: 'Agent not found.' });
+      return;
+    }
+    store.controller.agents = store.controller.agents.filter((a) => a.id !== agentId);
+    store.controller.commands = store.controller.commands.filter((c) => c.agentId !== agentId);
+    appendFleetAudit(store, 'controller', existing.name, 'Removed Agent from Controller fleet', 'warn');
+    saveFleetStore(store);
+    res.json({ ok: true, fleet: buildFleetStatusResponse(store) });
+  });
+
+  app.post('/api/fleet/controller/agents/:agentId/commands', (req: Request, res: Response) => {
+    const agentId = String(req.params.agentId || '');
+    const store = loadFleetStore();
+    if (store.role !== 'controller') {
+      res.status(400).json({ detail: 'Host must be in Controller role to queue commands.' });
+      return;
+    }
+    const agent = store.controller.agents.find((a) => a.id === agentId);
+    if (!agent) {
+      res.status(404).json({ detail: 'Target Agent not found.' });
+      return;
+    }
+
+    const type = String(req.body?.type || '').toLowerCase();
+    if (!ALLOWED_FLEET_COMMANDS.has(type)) {
+      res.status(400).json({ detail: 'Unsupported command type.' });
+      return;
+    }
+
+    const rawPayload = (req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {}) as Record<
+      string,
+      unknown
+    >;
+    let validatedPayload: Record<string, unknown> = {};
+    let summary = '';
+
+    if (type === 'ping') {
+      summary = 'Queued ping / telemetry refresh';
+    } else if (type === 'service_action') {
+      const action = String(rawPayload.action || '').toLowerCase();
+      if (!ALLOWED_ACTIONS.has(action)) {
+        res.status(400).json({ detail: 'service_action requires action: start, stop, or restart.' });
+        return;
+      }
+      validatedPayload = { action };
+      summary = `Queued MMDVMHost ${action}`;
+    } else if (type === 'tg_connect') {
+      const mode = String(rawPayload.mode || '').toLowerCase();
+      const target = sanitizeIniString(rawPayload.target ?? '', 32);
+      if (!ALLOWED_DIGITAL_MODE_SET.has(mode) || !target) {
+        res.status(400).json({ detail: 'tg_connect requires a valid digital mode and target.' });
+        return;
+      }
+      const slot = mode === 'dmr' ? (Number(rawPayload.slot) === 1 ? 1 : 2) : undefined;
+      validatedPayload = slot ? { mode, target, slot } : { mode, target };
+      summary = `Queued ${mode.toUpperCase()} link to ${target}${slot ? ` (TS${slot})` : ''}`;
+    } else if (type === 'tg_disconnect') {
+      const mode = String(rawPayload.mode || '').toLowerCase();
+      if (!ALLOWED_DIGITAL_MODE_SET.has(mode)) {
+        res.status(400).json({ detail: 'tg_disconnect requires a valid digital mode.' });
+        return;
+      }
+      const slot = mode === 'dmr' ? (Number(rawPayload.slot) === 1 ? 1 : 2) : undefined;
+      validatedPayload = slot ? { mode, slot } : { mode };
+      summary = `Queued ${mode.toUpperCase()} unlink`;
+    } else if (type === 'config_sync') {
+      const localCfg = readConfigFromDisk();
+      validatedPayload = {
+        callsign: localCfg.callsign,
+        dmrId: localCfg.dmrId,
+        dmrColorCode: localCfg.dmrColorCode,
+        modes: localCfg.modes,
+      };
+      summary = `Queued config snapshot push (Callsign=${localCfg.callsign})`;
+    }
+
+    const command: StoredFleetCommand = {
+      id: `cmd_${crypto.randomBytes(6).toString('hex')}`,
+      agentId: agent.id,
+      agentName: agent.name,
+      type: type as FleetCommandType,
+      payload: validatedPayload,
+      status: 'queued',
+      result: null,
+      createdAt: new Date().toISOString(),
+      dispatchedAt: null,
+      completedAt: null,
+    };
+
+    store.controller.commands.unshift(command);
+    store.controller.commands = store.controller.commands.slice(0, 120);
+    appendFleetAudit(store, 'controller', agent.name, summary, 'ok');
+    saveFleetStore(store);
+
+    res.status(201).json({
+      ok: true,
+      command,
+      fleet: buildFleetStatusResponse(store),
+    });
+  });
+
+  // Preview/MOCK_MODE helper to simulate an Agent Push/Pull cycle for a registered Agent
+  app.post('/api/fleet/controller/agents/:agentId/simulate-checkin', async (req: Request, res: Response) => {
+    if (!MOCK_MODE) {
+      res.status(403).json({ detail: 'Simulated check-in is only enabled in MOCK_MODE.' });
+      return;
+    }
+    const agentId = String(req.params.agentId || '');
+    const store = loadFleetStore();
+    const agent = store.controller.agents.find((a) => a.id === agentId);
+    if (!agent) {
+      res.status(404).json({ detail: 'Agent not found.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const prevTel = (agent.telemetry || {}) as Record<string, unknown>;
+    const prevConns = (prevTel.connections || {
+      dmr: { target: '91', connected: true, slot: 2 },
+      ysf: { target: 'US-AmericaLink', connected: true },
+      dstar: { target: '', connected: false },
+      p25: { target: '', connected: false },
+      nxdn: { target: '', connected: false },
+    }) as Record<DigitalModeId, { target: string; connected: boolean; slot?: 1 | 2 }>;
+
+    let running = typeof prevTel.serviceRunning === 'boolean' ? prevTel.serviceRunning : true;
+    const perms: AgentPermissions = (prevTel.permissions as AgentPermissions) || {
+      allowServiceControl: true,
+      allowTgControl: true,
+      allowConfigPush: false,
+    };
+
+    const pending = store.controller.commands.filter(
+      (c) => c.agentId === agent.id && (c.status === 'queued' || c.status === 'dispatched'),
+    );
+    for (const cmd of pending) {
+      cmd.dispatchedAt = cmd.dispatchedAt || now;
+      cmd.completedAt = now;
+      if (cmd.type === 'ping') {
+        cmd.status = 'completed';
+        cmd.result = 'Pong · telemetry refreshed (simulated Agent)';
+      } else if (cmd.type === 'service_action') {
+        const act = String(cmd.payload.action || 'restart');
+        running = act !== 'stop';
+        cmd.status = 'completed';
+        cmd.result = `MMDVMHost ${act} completed (simulated Agent)`;
+      } else if (cmd.type === 'tg_connect') {
+        const m = String(cmd.payload.mode || 'dmr') as DigitalModeId;
+        const t = String(cmd.payload.target || '');
+        const slot = m === 'dmr' ? (Number(cmd.payload.slot) === 1 ? 1 : 2) : undefined;
+        prevConns[m] = slot ? { target: t, connected: true, slot } : { target: t, connected: true };
+        cmd.status = 'completed';
+        cmd.result = `Linked ${m.toUpperCase()} to ${t}`;
+      } else if (cmd.type === 'tg_disconnect') {
+        const m = String(cmd.payload.mode || 'dmr') as DigitalModeId;
+        prevConns[m] = m === 'dmr' ? { target: '', connected: false, slot: 2 } : { target: '', connected: false };
+        cmd.status = 'completed';
+        cmd.result = `Unlinked ${m.toUpperCase()}`;
+      } else if (cmd.type === 'config_sync') {
+        if (!perms.allowConfigPush) {
+          cmd.status = 'rejected';
+          cmd.result = 'Blocked by Agent permission (allowConfigPush=false)';
+        } else {
+          cmd.status = 'completed';
+          cmd.result = 'Applied Controller config snapshot';
+        }
+      }
+      appendFleetAudit(
+        store,
+        'controller',
+        agent.name,
+        `Agent ack (${cmd.type}): ${cmd.result}`,
+        cmd.status === 'completed' ? 'ok' : cmd.status === 'rejected' ? 'warn' : 'error',
+      );
+    }
+
+    const localCfg = readConfigFromDisk();
+    agent.lastSeenAt = now;
+    agent.telemetry = {
+      hostname: `${agent.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}.local`,
+      platform: 'linux arm64 (Raspberry Pi 4)',
+      callsign: typeof prevTel.callsign === 'string' ? prevTel.callsign : localCfg.callsign,
+      dmrId: typeof prevTel.dmrId === 'number' ? prevTel.dmrId : localCfg.dmrId,
+      rxFrequency: 438800000,
+      txFrequency: 438800000,
+      duplex: false,
+      uartPort: '/dev/ttyAMA0',
+      display: 'OLED',
+      serviceRunning: running,
+      serviceState: running ? 'RUNNING' : 'STOPPED',
+      uptimeSeconds: running ? 14280 : 0,
+      activeModes: ['DMR', 'YSF', 'D-Star'],
+      connections: prevConns,
+      activeTransmission: null,
+      recentHeard: readRecentEntries(4).entries,
+      permissions: perms,
+      capturedAt: now,
+    };
+
+    if (pending.length === 0) {
+      appendFleetAudit(store, 'controller', agent.name, 'Received simulated Agent heartbeat Push/Pull', 'ok');
+    }
+    saveFleetStore(store);
+    res.json({ ok: true, processedCommands: pending.length, fleet: buildFleetStatusResponse(store) });
+  });
+
+  app.put('/api/fleet/agent/config', (req: Request, res: Response) => {
+    const store = loadFleetStore();
+    try {
+      if (typeof req.body?.controllerUrl === 'string') {
+        store.agent.controllerUrl = validateControllerUrl(req.body.controllerUrl);
+      }
+      if (typeof req.body?.agentName === 'string' && req.body.agentName.trim()) {
+        store.agent.agentName = sanitizeIniString(req.body.agentName, 48);
+      }
+      if (req.body?.pollIntervalSec !== undefined) {
+        const interval = Math.round(Number(req.body.pollIntervalSec));
+        if (!Number.isFinite(interval) || interval < 5 || interval > 300) {
+          throw new Error('Poll interval must be between 5 and 300 seconds.');
+        }
+        store.agent.pollIntervalSec = interval;
+      }
+      if (req.body?.clearToken) {
+        store.agent.token = '';
+        store.agent.tokenPrefix = '';
+      } else if (typeof req.body?.token === 'string' && req.body.token.trim()) {
+        const cleanedToken = req.body.token.trim().replace(/[\r\n]/g, '').slice(0, 128);
+        store.agent.token = cleanedToken;
+        store.agent.tokenPrefix = cleanedToken.slice(0, 12);
+      }
+      if (req.body?.permissions && typeof req.body.permissions === 'object') {
+        const p = req.body.permissions as Record<string, unknown>;
+        store.agent.permissions = {
+          allowServiceControl:
+            p.allowServiceControl !== undefined ? Boolean(p.allowServiceControl) : store.agent.permissions.allowServiceControl,
+          allowTgControl:
+            p.allowTgControl !== undefined ? Boolean(p.allowTgControl) : store.agent.permissions.allowTgControl,
+          allowConfigPush:
+            p.allowConfigPush !== undefined ? Boolean(p.allowConfigPush) : store.agent.permissions.allowConfigPush,
+        };
+      }
+      appendFleetAudit(store, 'agent', store.agent.agentName, 'Updated Agent Push/Pull settings & permissions', 'ok');
+      saveFleetStore(store);
+      res.json({ ok: true, fleet: buildFleetStatusResponse(store) });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Invalid Agent configuration' });
+    }
+  });
+
+  app.post('/api/fleet/agent/sync-now', async (_req: Request, res: Response) => {
+    const result = await runAgentPushPullCycle();
+    const store = loadFleetStore();
+    if (!result.ok) {
+      res.status(502).json({
+        ok: false,
+        detail: result.error || 'Agent Push/Pull sync failed',
+        fleet: buildFleetStatusResponse(store),
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      pulledCount: result.pulledCount,
+      fleet: buildFleetStatusResponse(store),
+    });
+  });
+
+  // Controller Push/Pull Ingestion Endpoint (authenticated by per-Agent Bearer pairing token)
+  app.post('/api/fleet/push-pull', (req: Request, res: Response) => {
+    const store = loadFleetStore();
+    if (store.role !== 'controller') {
+      res.status(403).json({ detail: 'This MultiStarConsole node is not configured as a Controller.' });
+      return;
+    }
+
+    const authHeader = String(req.headers.authorization || '');
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const rawToken = bearerMatch ? bearerMatch[1].trim() : '';
+    if (!rawToken) {
+      res.status(401).json({ detail: 'Missing Agent Bearer token.' });
+      return;
+    }
+
+    const matchedAgent = store.controller.agents.find((a) => constantTimeTokenMatches(rawToken, a.tokenHash));
+    if (!matchedAgent) {
+      res.status(401).json({ detail: 'Invalid Agent pairing token.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    matchedAgent.lastSeenAt = now;
+    if (typeof req.body?.pollIntervalSec === 'number') {
+      matchedAgent.pollIntervalSec = Math.max(5, Math.min(300, Math.round(req.body.pollIntervalSec)));
+    }
+    if (req.body?.telemetry && typeof req.body.telemetry === 'object') {
+      matchedAgent.telemetry = req.body.telemetry as Record<string, unknown>;
+    }
+
+    // Apply command execution acknowledgements pushed from Agent
+    const incomingAcks = Array.isArray(req.body?.commandAcks) ? req.body.commandAcks : [];
+    for (const rawAck of incomingAcks) {
+      const ack = rawAck as Partial<CommandAck>;
+      if (!ack.id) continue;
+      const targetCmd = store.controller.commands.find((c) => c.id === ack.id && c.agentId === matchedAgent.id);
+      if (!targetCmd) continue;
+      const validStatus = ack.status === 'completed' || ack.status === 'failed' || ack.status === 'rejected';
+      targetCmd.status = validStatus ? ack.status! : 'completed';
+      targetCmd.result = typeof ack.result === 'string' ? ack.result.slice(0, 240) : 'Acknowledged';
+      targetCmd.completedAt = typeof ack.completedAt === 'string' ? ack.completedAt : now;
+      appendFleetAudit(
+        store,
+        'controller',
+        matchedAgent.name,
+        `Agent ack (${targetCmd.type}): ${targetCmd.result}`,
+        targetCmd.status === 'completed' ? 'ok' : targetCmd.status === 'rejected' ? 'warn' : 'error',
+      );
+    }
+
+    // Pull any queued commands waiting for this Agent
+    const pendingToPull = store.controller.commands
+      .filter((c) => c.agentId === matchedAgent.id && c.status === 'queued')
+      .reverse(); // FIFO execution order
+
+    for (const cmd of pendingToPull) {
+      cmd.status = 'dispatched';
+      cmd.dispatchedAt = now;
+    }
+
+    saveFleetStore(store);
+
+    res.json({
+      ok: true,
+      controllerTime: now,
+      agentId: matchedAgent.id,
+      agentName: matchedAgent.name,
+      commands: pendingToPull.map((c) => ({
+        id: c.id,
+        type: c.type,
+        payload: c.payload,
+        createdAt: c.createdAt,
+      })),
+    });
+  });
+
+  // Background Agent Push/Pull scheduler (runs only when host role === 'agent')
+  const agentScheduler = setInterval(() => {
+    const store = loadFleetStore();
+    if (store.role !== 'agent' || !store.agent.controllerUrl || !store.agent.token) return;
+    const intervalMs = Math.max(5, store.agent.pollIntervalSec) * 1000;
+    if (Date.now() - agentRuntime.lastAttemptMs >= intervalMs) {
+      void runAgentPushPullCycle();
+    }
+  }, 5000);
+  agentScheduler.unref?.();
+
+  // 8. Safe allowlisted inspection of MultiStarConsole installer, systemd, config & backend source files
+  app.get('/api/project-files', (_req: Request, res: Response) => {
+    const files: Array<{ key: string; label: string; language: string; content: string }> = [];
+    for (const [key, meta] of Object.entries(INSPECTABLE_FILES)) {
+      const resolved = path.resolve(ROOT_DIR, meta.relPath);
+      if (!resolved.startsWith(ROOT_DIR + path.sep)) continue;
+      if (fs.existsSync(resolved)) {
+        const raw = fs.readFileSync(resolved, 'utf-8');
+        files.push({
+          key,
+          label: meta.label,
+          language: meta.language,
+          content: key.endsWith('.ini') ? maskIniSecrets(raw) : raw,
+        });
+      }
+    }
+    res.json({ files });
+  });
+
+  // Mount Vite in dev mode or static dist in production
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`MultiStarConsole preview server listening on http://0.0.0.0:${PORT} (MOCK_MODE=${MOCK_MODE})`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start MultiStarConsole server:', err);
+  process.exit(1);
+});
