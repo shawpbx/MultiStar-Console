@@ -1,3 +1,5 @@
+> **BETA Doesn't Work**
+
 # MultiStarConsole
 
 A native Linux **MMDVM digital voice hotspot dashboard and configuration manager** for **Raspberry Pi 4/5** (Raspberry Pi OS 12/13) and **Debian 12/13**.
@@ -23,8 +25,8 @@ Run the automated installer on a clean Raspberry Pi OS or Debian system:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git
-git clone <your-multistarconsole-repo-url> multistarconsole
-cd multistarconsole
+git clone https://github.com/shawpbx/MultiStar-Console.git
+cd MultiStar-Console
 sudo bash install.sh
 ```
 
@@ -77,7 +79,7 @@ sudo reboot
 If you only want to pull the latest MultiStarConsole web UI and FastAPI backend without rebuilding `MMDVMHost` and the gateways:
 
 ```bash
-cd ~/multistarconsole
+cd ~/MultiStar-Console
 git pull --ff-only
 sudo rsync -a --delete \
   --exclude '.git' \
@@ -96,7 +98,7 @@ sudo systemctl restart multistarconsole-web.service
 To also recompile the latest upstream `g4klx` binaries and refresh `systemd` units (existing INI files in `/etc/mmdvmhost` are preserved):
 
 ```bash
-cd ~/multistarconsole
+cd ~/MultiStar-Console
 git pull --ff-only
 sudo bash install.sh
 ```
