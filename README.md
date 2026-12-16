@@ -1,0 +1,154 @@
+# MultiStarConsole
+
+A native Linux **MMDVM digital voice hotspot dashboard and configuration manager** for **Raspberry Pi 4/5** (Raspberry Pi OS 12/13) and **Debian 12/13**.
+
+- **Multi-mode RF & Network activity**: Real-time Last Heard stream (SSE) and per-mode Talkgroup / Reflector linking for **DMR, YSF, D-Star, P25, and NXDN**.
+- **Hardware & Display support**: USB modems (e.g. ZUMspot-USB `/dev/ttyACM0`), Raspberry Pi GPIO Simplex/Duplex MMDVM hats (`/dev/ttyAMA0`), and I2C OLED displays (`0.96"` Type 3 / `1.3"` Type 6 via `/dev/i2c-1`).
+- **Cross-Mode Bridges**: Built-in management for `YSF2DMR`, `DMR2YSF`, `YSF2P25`, `YSF2NXDN`, and `DMR2NXDN`.
+- **Controller-Agent (Push/Pull) Fleet**: Monitor and manage multiple remote MultiStarConsole hotspots from a single Controller over outbound HTTP/HTTPS without inbound firewall port forwarding on remote Agents.
+
+---
+
+## Supported Systems
+
+- **Raspberry Pi OS 12 (Bookworm)** and **13 (Trixie)** on Raspberry Pi 4 / 5 (`arm64` / `armhf`)
+- **Debian 12 (Bookworm)** and **13 (Trixie)** (`amd64` / `arm64` / `armhf`)
+- **Hardware**: USB MMDVM modem (`/dev/ttyACM*`, `/dev/ttyUSB*`) or Raspberry Pi GPIO Simplex / Duplex MMDVM hat (`/dev/ttyAMA0`), plus optional I2C OLED display (`/dev/i2c-1`)
+
+---
+
+## Native Linux Installation
+
+Run the automated installer on a clean Raspberry Pi OS or Debian system:
+
+```bash
+sudo apt-get update && sudo apt-get install -y git
+git clone <your-multistarconsole-repo-url> multistarconsole
+cd multistarconsole
+sudo bash install.sh
+```
+
+> **Low-memory boards (1–2 GB RAM):** `install.sh` automatically caps parallel C++ compile jobs and creates a temporary 1 GiB build swap file in `/var/tmp` when RAM is tight. You can also force single-threaded builds explicitly:
+> ```bash
+> sudo BUILD_JOBS=1 bash install.sh
+> ```
+
+### What `install.sh` Configures
+
+1. Installs build tools, Python 3 venv, Node.js 22 LTS (if `< 20`), `i2c-tools`, and `mosquitto`.
+2. Creates least-privilege system users (`mmdvm` and `multistarconsole`) with `dialout` / `gpio` / `i2c` permissions and scoped `sudoers` rules limited strictly to MultiStarConsole `systemd` units.
+3. On Raspberry Pi, writes an `[all]`-scoped hardware block to `/boot/firmware/config.txt` (or `/boot/config.txt`) enabling GPIO 14/15 hardware UART (`/dev/ttyAMA0`) and I2C (`/dev/i2c-1`), and frees the serial console in `cmdline.txt`.
+4. Configures a loopback-only Mosquitto MQTT broker (`127.0.0.1:1883`).
+5. Compiles native `g4klx` binaries from source (`MMDVMHost` with `ArduiPi_OLED` when available on Raspberry Pi, `YSFGateway`, `P25Gateway`, and `NXDNGateway`) into `/usr/local/bin/`.
+6. Builds the Vite frontend and installs the FastAPI backend into `/opt/multistarconsole`.
+7. Installs default INI files into `/etc/mmdvmhost` (preserving existing configs on re-runs) and enables `systemd` services:
+   - `multistarconsole-web.service` (Web UI & API on port **8000**)
+   - `mmdvmhost.service`
+   - `ysfgateway.service`, `p25gateway.service`, `nxdngateway.service`
+
+### Reboot After Raspberry Pi GPIO / OLED Setup
+
+If the installer updated Raspberry Pi UART or I2C boot settings, reboot once before transmitting on a GPIO hat or OLED display:
+
+```bash
+sudo reboot
+```
+
+---
+
+## First-Time Configuration
+
+1. Open the dashboard in your browser:
+   ```
+   http://<your-host-ip>:8000
+   ```
+2. Go to **Setup → Configuration**.
+3. Enter your **Callsign**, **DMR ID**, and **RX/TX Frequencies**.
+4. Choose your **Hardware Profile** (USB modem or Raspberry Pi GPIO Simplex / Duplex) and verify the detected serial port (`/dev/ttyACM0` or `/dev/ttyAMA0`).
+5. Optionally enable **OLED Display** (`Type=3` for 0.96" SSD1306 or `Type=6` for 1.3" SH1106).
+6. Enable your desired digital modes (DMR, YSF, D-Star, P25, NXDN) and click **Save & Restart MMDVMHost**.
+
+---
+
+## Updating from the Command Line
+
+### Fast Dashboard & Backend Update (No C++ Recompile)
+
+If you only want to pull the latest MultiStarConsole web UI and FastAPI backend without rebuilding `MMDVMHost` and the gateways:
+
+```bash
+cd ~/multistarconsole
+git pull --ff-only
+sudo rsync -a --delete \
+  --exclude '.git' \
+  --exclude 'node_modules' \
+  --exclude 'venv' \
+  --exclude 'logs' \
+  ./ /opt/multistarconsole/
+cd /opt/multistarconsole
+sudo npm ci && sudo npm run build
+sudo /opt/multistarconsole/venv/bin/pip install -r /opt/multistarconsole/backend/requirements.txt
+sudo systemctl restart multistarconsole-web.service
+```
+
+### Full Update (Including `MMDVMHost`, Gateways & Systemd Units)
+
+To also recompile the latest upstream `g4klx` binaries and refresh `systemd` units (existing INI files in `/etc/mmdvmhost` are preserved):
+
+```bash
+cd ~/multistarconsole
+git pull --ff-only
+sudo bash install.sh
+```
+
+---
+
+## Controller-Agent (Push/Pull) Setup
+
+MultiStarConsole supports managing multiple remote hotspots from one **Controller** node over outbound HTTP/HTTPS:
+
+1. **On the Controller node**:
+   - Open **Fleet Control → Role & Pairing**, select **Controller**, and register a new **Agent**.
+   - Copy the one-time **Agent Bearer Token** and **Controller Endpoint URL**.
+2. **On each remote Agent node**:
+   - Open **Fleet Control → Role & Pairing**, select **Agent**, paste the **Controller Base URL** and **Pairing Bearer Token**, set the sync interval (5–300s), and click **Save Agent Settings**.
+   - Under **Fleet Control → Local Agent Permissions**, choose which remote operations the Controller is allowed to execute (`Service Control`, `Talkgroup Linking`, `Config Push`).
+
+Because Agents initiate all requests outbound to `/api/fleet/push-pull`, remote nodes behind CGNAT, LTE, or home NAT routers require no inbound port forwarding.
+
+---
+
+## Useful Service & Diagnostic Commands
+
+```bash
+# Check status of all MultiStarConsole services
+systemctl status multistarconsole-web mmdvmhost ysfgateway p25gateway nxdngateway
+
+# Follow live MMDVMHost logs
+journalctl -u mmdvmhost -f
+tail -f /var/log/mmdvm/mmdvmhost-stdout.log
+
+# Follow MultiStarConsole web backend logs
+journalctl -u multistarconsole-web -f
+
+# Verify Raspberry Pi GPIO UART and I2C OLED bus
+ls -la /dev/ttyAMA* /dev/serial0 /dev/i2c-*
+i2cdetect -y 1
+```
+
+---
+
+## Local Development (Mock Mode)
+
+To run the web UI locally on a workstation without an attached MMDVM modem (`MOCK_MODE=true` on port `3000`):
+
+```bash
+npm install
+npm run dev
+```
+
+---
+
+## Inspiration
+
+See [`CREDITS.md`](./CREDITS.md) for the open-source amateur radio digital voice contributors who inspired MultiStarConsole.
