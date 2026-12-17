@@ -1129,7 +1129,7 @@ _mock_update_state: dict = {
 
 
 def _read_local_git_commit() -> Optional[str]:
-    commit_file = ROOT_DIR / ".git-commit"
+    commit_file = PROJECT_ROOT / ".git-commit"
     if commit_file.is_file():
         try:
             val = commit_file.read_text(encoding="utf-8", errors="ignore").strip()
@@ -1137,10 +1137,10 @@ def _read_local_git_commit() -> Optional[str]:
                 return val[:12]
         except OSError:
             pass
-    if (ROOT_DIR / ".git").exists():
+    if (PROJECT_ROOT / ".git").exists():
         try:
             proc = subprocess.run(
-                ["git", "-C", str(ROOT_DIR), "rev-parse", "--short", "HEAD"],
+                ["git", "-C", str(PROJECT_ROOT), "rev-parse", "--short", "HEAD"],
                 capture_output=True,
                 text=True,
                 timeout=3,

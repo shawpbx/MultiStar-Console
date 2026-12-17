@@ -365,9 +365,17 @@ export default function App() {
     setUpdateBusy(true);
     try {
       const res = await fetch('/api/system/update', { method: 'POST' });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: { detail?: string; state?: SystemUpdateStatus } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = { detail: rawText.slice(0, 200) };
+        }
+      }
       if (!res.ok) {
-        throw new Error(data.detail || 'Unable to start GitHub update');
+        throw new Error(data.detail || `HTTP ${res.status}: Unable to start GitHub update`);
       }
       if (data.state) {
         setUpdateState(data.state);

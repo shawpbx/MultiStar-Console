@@ -123,6 +123,14 @@ done
 if [[ -f "${INSTALL_DIR}/scripts/update-from-github.sh" ]]; then
   install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/update-from-github.sh" /usr/local/sbin/multistarconsole-update
 fi
+if ! grep -q "/usr/local/sbin/multistarconsole-update" /etc/sudoers.d/multistarconsole 2>/dev/null; then
+  SUDO_UPD_TMP="$(mktemp)"
+  printf 'multistarconsole ALL=(root) NOPASSWD: /usr/local/sbin/multistarconsole-update ""\n' > "${SUDO_UPD_TMP}"
+  if visudo -cf "${SUDO_UPD_TMP}" >/dev/null 2>&1; then
+    install -m 0440 -o root -g root "${SUDO_UPD_TMP}" /etc/sudoers.d/multistarconsole-update
+  fi
+  rm -f "${SUDO_UPD_TMP}"
+fi
 systemctl daemon-reload
 
 write_state "completed" "restarting" "Updated to ${NEW_COMMIT} (${NEW_SUBJECT}). Restarting dashboard..." "${NEW_COMMIT}"
