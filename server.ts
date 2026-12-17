@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import dotenv from 'dotenv';
 import express, { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
+import { BeaconDaemon } from './beacon/beaconDaemon';
 
 dotenv.config();
 
@@ -91,6 +92,31 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
     label: 'systemd/nxdngateway.service',
     language: 'ini',
     relPath: 'systemd/nxdngateway.service',
+  },
+  'systemd/radio-beacon.service': {
+    label: 'systemd/radio-beacon.service',
+    language: 'ini',
+    relPath: 'systemd/radio-beacon.service',
+  },
+  'Dockerfile.beacon': {
+    label: 'Dockerfile.beacon',
+    language: 'dockerfile',
+    relPath: 'Dockerfile.beacon',
+  },
+  'beacon/beaconDaemon.ts': {
+    label: 'beacon/beaconDaemon.ts',
+    language: 'typescript',
+    relPath: 'beacon/beaconDaemon.ts',
+  },
+  'beacon/configParser.ts': {
+    label: 'beacon/configParser.ts',
+    language: 'typescript',
+    relPath: 'beacon/configParser.ts',
+  },
+  'beacon/conflictEngine.ts': {
+    label: 'beacon/conflictEngine.ts',
+    language: 'typescript',
+    relPath: 'beacon/conflictEngine.ts',
   },
   'systemd/multistarconsole-mosquitto.conf': {
     label: 'systemd/multistarconsole-mosquitto.conf',
@@ -1951,6 +1977,16 @@ async function runAgentPushPullCycle(): Promise<{ ok: boolean; error?: string; p
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '256kb' }));
+
+  // 0. UDP Multicast Ham Radio Discovery Beacon & Local Fleet Status API (/api/fleet/stream, /api/fleet/nodes, etc.)
+  const beaconDaemon = new BeaconDaemon({
+    configPath: path.join(path.dirname(MMDVM_INI_PATH), 'node-beacon.json'),
+    mmdvmFallbackPath: MMDVM_INI_PATH,
+    httpPort: PORT,
+    mockMode: MOCK_MODE,
+  });
+  await beaconDaemon.start();
+  beaconDaemon.mountRoutes(app);
 
   // 1. Service Status
   app.get('/api/status', async (_req: Request, res: Response) => {

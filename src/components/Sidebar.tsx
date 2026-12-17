@@ -8,6 +8,7 @@ import {
   FileCode2,
   Network,
   Play,
+  Radio,
   RotateCw,
   Settings2,
   Sliders,
@@ -39,9 +40,10 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
-const PRIMARY_NAV_ITEMS: Array<{ id: 'live' | 'crossmode' | 'fleet'; label: string; icon: typeof Activity }> = [
+const PRIMARY_NAV_ITEMS: Array<{ id: 'live' | 'crossmode' | 'beacon' | 'fleet'; label: string; icon: typeof Activity }> = [
   { id: 'live', label: 'Live Activity', icon: Activity },
   { id: 'crossmode', label: 'Cross-Mode', icon: ArrowLeftRight },
+  { id: 'beacon', label: 'LAN Beacon', icon: Radio },
   { id: 'fleet', label: 'Fleet Control', icon: Network },
 ];
 

@@ -10,6 +10,7 @@ const TAB_LABELS: Record<NavTab, string> = {
   live: 'Live Activity',
   config: 'Configuration',
   crossmode: 'Cross-Mode',
+  beacon: 'LAN Beacon',
   fleet: 'Fleet Control',
   logs: 'Raw Log',
   install: 'Install & System',

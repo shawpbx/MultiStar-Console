@@ -4,7 +4,7 @@ export type DigitalModeId = 'dmr' | 'ysf' | 'dstar' | 'p25' | 'nxdn';
 
 export type SetupSubTab = 'config' | 'logs' | 'install';
 
-export type NavTab = 'live' | 'crossmode' | 'fleet' | SetupSubTab;
+export type NavTab = 'live' | 'crossmode' | 'beacon' | 'fleet' | SetupSubTab;
 
 export interface ModeConnectionState {
   mode: DigitalModeId;

@@ -4,6 +4,7 @@ import { ArchitectureView } from './components/ArchitectureView';
 import { ConfigEditorView } from './components/ConfigEditorView';
 import { CrossModeView } from './components/CrossModeView';
 import { FleetControlView } from './components/FleetControlView';
+import { FleetStatusPage } from './components/FleetStatusPage';
 import { LiveActivityView } from './components/LiveActivityView';
 import { RawLogView } from './components/RawLogView';
 import { Sidebar } from './components/Sidebar';
@@ -36,7 +37,12 @@ const SETUP_SUB_TABS: Array<{ id: SetupSubTab; label: string; icon: typeof Slide
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('live');
+  const isStandaloneBeacon =
+    typeof window !== 'undefined' &&
+    (window.location.port === '3099' ||
+      new URLSearchParams(window.location.search).get('view') === 'beacon');
+
+  const [activeTab, setActiveTab] = useState<NavTab>(isStandaloneBeacon ? 'beacon' : 'live');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [entries, setEntries] = useState<HeardEntry[]>([]);
@@ -405,6 +411,10 @@ export default function App() {
 
   const isSetupView = activeTab === 'config' || activeTab === 'logs' || activeTab === 'install';
 
+  if (isStandaloneBeacon) {
+    return <FleetStatusPage standalone onNotify={pushToast} />;
+  }
+
   return (
     <div className="min-h-screen flex bg-[#090D14] text-[#E6EDF5]">
       <Sidebar
@@ -520,6 +530,8 @@ export default function App() {
               onBridgeAction={handleBridgeAction}
             />
           )}
+
+          {activeTab === 'beacon' && <FleetStatusPage onNotify={pushToast} />}
 
           {activeTab === 'fleet' && <FleetControlView onNotify={pushToast} />}
 
