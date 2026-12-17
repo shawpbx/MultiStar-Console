@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Code2, Cpu, Eye, EyeOff, Monitor, RefreshCw, RotateCw, Save, Usb } from 'lucide-react';
+import { Code2, Cpu, Database, Eye, EyeOff, Monitor, RefreshCw, RotateCw, Save, Usb } from 'lucide-react';
 import type {
   DmrNetworkConfig,
+  HostFilesStatus,
+  HostFilesUpdateResponse,
   I2cBusDevice,
   MmdvmConfig,
   MmdvmConfigSavePayload,
@@ -363,6 +365,75 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
   const [probingModem, setProbingModem] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [probeReport, setProbeReport] = useState<ModemProbeReport | null>(null);
+  const [hostFiles, setHostFiles] = useState<HostFilesStatus | null>(null);
+  const [loadingHostFiles, setLoadingHostFiles] = useState(false);
+  const [updatingHostTarget, setUpdatingHostTarget] = useState<string | null>(null);
+  const [hostUpdateMessage, setHostUpdateMessage] = useState<string | null>(null);
+  const [hostUpdateError, setHostUpdateError] = useState<string | null>(null);
+
+  const fetchHostFiles = useCallback(async () => {
+    setLoadingHostFiles(true);
+    try {
+      const res = await fetch('/api/hostfiles');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data: HostFilesStatus = await res.json();
+      setHostFiles(data);
+    } catch {
+      // Non-fatal: keep last status visible if available.
+    } finally {
+      setLoadingHostFiles(false);
+    }
+  }, []);
+
+  const handleUpdateHostFiles = useCallback(async (targets?: Array<'ysf' | 'p25' | 'nxdn'>) => {
+    const label = targets && targets.length === 1 ? targets[0] : 'all';
+    setUpdatingHostTarget(label);
+    setHostUpdateError(null);
+    setHostUpdateMessage(null);
+    try {
+      const res = await fetch('/api/hostfiles/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(targets ? { targets } : {}),
+      });
+      const data: HostFilesUpdateResponse & { detail?: string } = await res.json().catch(() => ({
+        ok: false,
+        results: [],
+        status: { configDir: '', files: [], mockMode: false },
+      }));
+      if (!res.ok) {
+        throw new Error(data.detail || `HTTP ${res.status}`);
+      }
+      if (data.status && Array.isArray(data.status.files)) {
+        setHostFiles(data.status);
+      } else {
+        await fetchHostFiles();
+      }
+      const okParts = (data.results || [])
+        .filter((r) => r.ok)
+        .map((r) => `${r.mode.toUpperCase()} (${r.entries.toLocaleString()})`);
+      const errParts = (data.results || [])
+        .filter((r) => !r.ok)
+        .map((r) => `${r.mode.toUpperCase()}: ${r.error || 'download failed'}`);
+      if (data.ok) {
+        setHostUpdateMessage(
+          okParts.length > 0
+            ? `Updated ${okParts.join(' · ')}${data.simulated ? ' (Simulated)' : ''}.`
+            : 'Reflector host files updated.',
+        );
+      } else {
+        setHostUpdateError(
+          errParts.length > 0
+            ? `Host file update incomplete — ${errParts.join('; ')}`
+            : 'One or more host files failed to update.',
+        );
+      }
+    } catch (err) {
+      setHostUpdateError(err instanceof Error ? err.message : 'Unable to update host files.');
+    } finally {
+      setUpdatingHostTarget(null);
+    }
+  }, [fetchHostFiles]);
 
   const scanUsbDevices = useCallback(async () => {
     setScanningUsb(true);
@@ -410,7 +481,8 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
 
   useEffect(() => {
     void scanUsbDevices();
-  }, [scanUsbDevices]);
+    void fetchHostFiles();
+  }, [scanUsbDevices, fetchHostFiles]);
 
   useEffect(() => {
     if (config) {
@@ -1787,6 +1859,105 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                 </div>
               );
             })}
+          </div>
+        </div>
+
+        {/* Section 6: Reflector Host Files (YSF, P25, NXDN) */}
+        <div className="p-6 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                <Database className="h-4 w-4 text-cyan-400" />
+                <span>Reflector Host Files (YSF · P25 · NXDN)</span>
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Downloads live <span className="font-mono text-slate-300">YSFHosts.json</span>,{' '}
+                <span className="font-mono text-slate-300">YSFHosts.txt</span>,{' '}
+                <span className="font-mono text-slate-300">P25Hosts.txt</span>, and{' '}
+                <span className="font-mono text-slate-300">NXDNHosts.txt</span> directories and restarts active gateways.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {(['ysf', 'p25', 'nxdn'] as const).map((target) => {
+                const isTargetBusy = updatingHostTarget === target;
+                return (
+                  <button
+                    key={target}
+                    type="button"
+                    disabled={updatingHostTarget !== null}
+                    onClick={() => void handleUpdateHostFiles([target])}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#243247] bg-[#0B1018] text-slate-300 hover:text-slate-100 hover:border-cyan-500/50 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${isTargetBusy ? 'animate-spin text-cyan-400' : 'text-slate-400'}`} />
+                    <span>{target.toUpperCase()}</span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                disabled={updatingHostTarget !== null}
+                onClick={() => void handleUpdateHostFiles()}
+                className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md border border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${updatingHostTarget === 'all' ? 'animate-spin' : ''}`} />
+                <span>{updatingHostTarget ? 'Updating Host Files…' : 'Update All Host Files'}</span>
+              </button>
+            </div>
+          </div>
+
+          {hostUpdateMessage && (
+            <div className="px-3.5 py-2.5 rounded-md border border-emerald-500/30 bg-emerald-950/25 text-xs text-emerald-300">
+              {hostUpdateMessage}
+            </div>
+          )}
+
+          {hostUpdateError && (
+            <div className="px-3.5 py-2.5 rounded-md border border-rose-500/40 bg-rose-950/30 text-xs text-rose-300">
+              {hostUpdateError}
+            </div>
+          )}
+
+          <div className="border border-[#1F2A3C] rounded-md bg-[#0B1018] divide-y divide-[#1A2434]">
+            {loadingHostFiles && !hostFiles ? (
+              <div className="px-4 py-3 text-xs text-slate-400">Checking host files…</div>
+            ) : hostFiles && hostFiles.files.length > 0 ? (
+              hostFiles.files.map((item) => {
+                const isEmpty = !item.exists || item.entryCount === 0;
+                const formattedDate = item.updatedAt
+                  ? new Date(item.updatedAt).toLocaleString(undefined, {
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : 'Never';
+                return (
+                  <div
+                    key={item.key}
+                    className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-semibold text-slate-100">{item.filename}</span>
+                        <span className="text-slate-500">·</span>
+                        <span className="text-slate-400">{item.label}</span>
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">{item.path}</div>
+                    </div>
+                    <div className="flex items-center gap-4 font-mono tabular-nums shrink-0">
+                      <span className={isEmpty ? 'text-amber-400' : 'text-emerald-400'}>
+                        {isEmpty ? '0 entries (update required)' : `${item.entryCount.toLocaleString()} entries`}
+                      </span>
+                      <span className="text-[11px] text-slate-500">{formattedDate}</span>
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="px-4 py-3 text-xs text-slate-400">
+                Click <span className="text-slate-200 font-medium">Update All Host Files</span> to download live YSF, P25, and NXDN reflector lists.
+              </div>
+            )}
           </div>
         </div>
 

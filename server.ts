@@ -105,6 +105,7 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
   'backend/main.py': { label: 'backend/main.py', language: 'python', relPath: 'backend/main.py' },
   'backend/oled_daemon.py': { label: 'backend/oled_daemon.py', language: 'python', relPath: 'backend/oled_daemon.py' },
   'backend/modem_probe.py': { label: 'backend/modem_probe.py', language: 'python', relPath: 'backend/modem_probe.py' },
+  'backend/hostfiles.py': { label: 'backend/hostfiles.py', language: 'python', relPath: 'backend/hostfiles.py' },
   'backend/mmdvm_parser.py': { label: 'backend/mmdvm_parser.py', language: 'python', relPath: 'backend/mmdvm_parser.py' },
   'CREDITS.md': { label: 'CREDITS.md', language: 'markdown', relPath: 'CREDITS.md' },
 };
@@ -1165,7 +1166,7 @@ async function applyModeConnection(mode: DigitalModeId, rawTarget: string | null
   if (mode === 'ysf') {
     const ysfPath = path.join(cfgDir, 'YSFGateway.ini');
     if (rawTarget === null) {
-      patchIniFilePreservingComments(ysfPath, { Network: { Startup: '' } });
+      patchIniFilePreservingComments(ysfPath, { Network: { Startup: '', Revert: '0' } });
       await restartUnitIfAvailable('ysfgateway.service');
       connectionUpdatedAt.ysf = new Date().toISOString();
       if (MOCK_MODE) {
@@ -1177,7 +1178,15 @@ async function applyModeConnection(mode: DigitalModeId, rawTarget: string | null
     if (!YSF_ROOM_RE.test(room)) {
       throw new Error('YSF room/reflector must be 1–32 characters (letters, digits, spaces, ., _, -).');
     }
-    patchIniFilePreservingComments(ysfPath, { Network: { Startup: room } });
+    const ysfPatch: Record<string, Record<string, string>> = {
+      Network: { Startup: room, Revert: '1' },
+      'YSF Network': { Enable: '1' },
+    };
+    const jsonHosts = path.join(cfgDir, 'YSFHosts.json');
+    if (fs.existsSync(jsonHosts) && fs.statSync(jsonHosts).size > 20) {
+      ysfPatch['YSF Network'].Hosts = jsonHosts;
+    }
+    patchIniFilePreservingComments(ysfPath, ysfPatch);
     await restartUnitIfAvailable('ysfgateway.service');
     connectionUpdatedAt.ysf = new Date().toISOString();
     if (MOCK_MODE) {
@@ -2452,6 +2461,156 @@ async function startServer() {
     const child = spawn(bin, args, { detached: true, stdio: 'ignore' });
     child.unref();
     res.json({ ok: true, state: await readUpdateState(false) });
+  });
+
+  // 6c. Reflector Host File Updater (YSF, P25, NXDN, FCS)
+  const buildMockHostFilesStatus = () => {
+    const cfgDir = path.dirname(MMDVM_INI_PATH);
+    const nowIso = new Date().toISOString();
+    return {
+      configDir: cfgDir,
+      mockMode: true,
+      files: [
+        {
+          key: 'ysfJson',
+          filename: 'YSFHosts.json',
+          label: 'YSF (JSON · YSFGateway)',
+          path: path.join(cfgDir, 'YSFHosts.json'),
+          exists: true,
+          sizeBytes: 312400,
+          entryCount: 1284,
+          updatedAt: nowIso,
+          simulated: true,
+        },
+        {
+          key: 'ysfTxt',
+          filename: 'YSFHosts.txt',
+          label: 'YSF (TXT · Bridges)',
+          path: path.join(cfgDir, 'YSFHosts.txt'),
+          exists: true,
+          sizeBytes: 118900,
+          entryCount: 1284,
+          updatedAt: nowIso,
+          simulated: true,
+        },
+        {
+          key: 'p25',
+          filename: 'P25Hosts.txt',
+          label: 'P25 Hosts',
+          path: path.join(cfgDir, 'P25Hosts.txt'),
+          exists: true,
+          sizeBytes: 16420,
+          entryCount: 418,
+          updatedAt: nowIso,
+          simulated: true,
+        },
+        {
+          key: 'nxdn',
+          filename: 'NXDNHosts.txt',
+          label: 'NXDN Hosts',
+          path: path.join(cfgDir, 'NXDNHosts.txt'),
+          exists: true,
+          sizeBytes: 12180,
+          entryCount: 312,
+          updatedAt: nowIso,
+          simulated: true,
+        },
+        {
+          key: 'fcs',
+          filename: 'FCSRooms.txt',
+          label: 'FCS Rooms',
+          path: path.join(cfgDir, 'FCSRooms.txt'),
+          exists: true,
+          sizeBytes: 4210,
+          entryCount: 89,
+          updatedAt: nowIso,
+          simulated: true,
+        },
+      ],
+    };
+  };
+
+  app.get('/api/hostfiles', async (_req: Request, res: Response) => {
+    if (MOCK_MODE) {
+      res.json(buildMockHostFilesStatus());
+      return;
+    }
+    try {
+      const cfgDir = path.dirname(MMDVM_INI_PATH);
+      const { stdout } = await execFileAsync(
+        'python3',
+        [
+          '-c',
+          'import json, sys; from pathlib import Path; from backend.hostfiles import get_hostfiles_status; print(json.dumps(get_hostfiles_status(Path(sys.argv[1]), False)))',
+          cfgDir,
+        ],
+        { cwd: ROOT_DIR, timeout: 8000 },
+      );
+      res.json(JSON.parse(stdout));
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : 'Unable to inspect host files.' });
+    }
+  });
+
+  app.post('/api/hostfiles/update', async (req: Request, res: Response) => {
+    const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : ['ysf', 'p25', 'nxdn'];
+    const targets = rawTargets
+      .map((t: unknown) => String(t).toLowerCase())
+      .filter((t: string) => t === 'ysf' || t === 'p25' || t === 'nxdn');
+    const finalTargets = targets.length > 0 ? targets : ['ysf', 'p25', 'nxdn'];
+
+    if (MOCK_MODE) {
+      const results = [];
+      if (finalTargets.includes('ysf')) {
+        results.push({
+          mode: 'ysf',
+          ok: true,
+          entries: 1284,
+          source: 'https://hostfiles.refcheck.radio/YSFHosts.json (Simulated)',
+          files: ['YSFHosts.json', 'YSFHosts.txt', 'FCSRooms.txt'],
+          error: null,
+        });
+      }
+      if (finalTargets.includes('p25')) {
+        results.push({
+          mode: 'p25',
+          ok: true,
+          entries: 418,
+          source: 'https://hostfiles.refcheck.radio/P25Hosts.txt (Simulated)',
+          files: ['P25Hosts.txt'],
+          error: null,
+        });
+      }
+      if (finalTargets.includes('nxdn')) {
+        results.push({
+          mode: 'nxdn',
+          ok: true,
+          entries: 312,
+          source: 'https://hostfiles.refcheck.radio/NXDNHosts.txt (Simulated)',
+          files: ['NXDNHosts.txt'],
+          error: null,
+        });
+      }
+      res.json({ ok: true, simulated: true, results, status: buildMockHostFilesStatus() });
+      return;
+    }
+
+    try {
+      const cfgDir = path.dirname(MMDVM_INI_PATH);
+      const { stdout } = await execFileAsync(
+        'python3',
+        [
+          '-c',
+          'import json, sys; from pathlib import Path; from backend.hostfiles import update_host_files; print(json.dumps(update_host_files(Path(sys.argv[1]), json.loads(sys.argv[2]), None, False)))',
+          cfgDir,
+          JSON.stringify(finalTargets),
+        ],
+        { cwd: ROOT_DIR, timeout: 30000 },
+      );
+      res.json(JSON.parse(stdout));
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : 'Unable to update host files.' });
+    }
   });
 
   // 7. Cross-Mode Configuration & Service Control

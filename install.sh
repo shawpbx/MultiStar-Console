@@ -425,13 +425,18 @@ if [[ -d "${BUILD_DIR}/NXDNClients/NXDNGateway/Audio" ]]; then
   cp -rn "${BUILD_DIR}/NXDNClients/NXDNGateway/Audio/." /usr/local/share/nxdngateway/Audio/
 fi
 
-for lookup in DMRIds.dat NXDN.csv YSFHosts.txt FCSRooms.txt P25Hosts.txt P25HostsLocal.txt NXDNHosts.txt NXDNHostsLocal.txt; do
+for lookup in DMRIds.dat NXDN.csv YSFHosts.json YSFHosts.txt FCSRooms.txt P25Hosts.txt P25HostsLocal.txt NXDNHosts.txt NXDNHostsLocal.txt; do
   if [[ ! -f "${CONFIG_DIR}/${lookup}" ]]; then
     touch "${CONFIG_DIR}/${lookup}"
     chown mmdvm:mmdvm "${CONFIG_DIR}/${lookup}"
     chmod 0664 "${CONFIG_DIR}/${lookup}"
   fi
 done
+
+log "Downloading initial YSF, P25, and NXDN reflector host lists into ${CONFIG_DIR}..."
+python3 "${SCRIPT_DIR}/backend/hostfiles.py" "${CONFIG_DIR}" || log "Warning: Initial host file download skipped (offline?); you can update them from the web UI."
+chown -R mmdvm:mmdvm "${CONFIG_DIR}"
+chmod 0664 "${CONFIG_DIR}"/*.txt "${CONFIG_DIR}"/*.json "${CONFIG_DIR}"/*.csv "${CONFIG_DIR}"/*.dat 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # 7. Install MultiStarConsole Application, Python venv, and Built Frontend

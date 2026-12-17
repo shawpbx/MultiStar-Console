@@ -101,6 +101,7 @@ INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("backend/main.py", "python", "backend/main.py"),
     ("backend/oled_daemon.py", "python", "backend/oled_daemon.py"),
     ("backend/modem_probe.py", "python", "backend/modem_probe.py"),
+    ("backend/hostfiles.py", "python", "backend/hostfiles.py"),
     ("backend/mmdvm_parser.py", "python", "backend/mmdvm_parser.py"),
     ("CREDITS.md", "markdown", "CREDITS.md"),
 ]
@@ -1319,6 +1320,34 @@ async def api_trigger_system_update():
 
 
 # ---------------------------------------------------------------------------
+# Reflector Host File Updater (YSF, P25, NXDN, FCS)
+# ---------------------------------------------------------------------------
+class HostFilesUpdateRequest(BaseModel):
+    targets: Optional[list[Literal["ysf", "p25", "nxdn"]]] = None
+
+
+@app.get("/api/hostfiles")
+async def api_get_hostfiles():
+    from backend.hostfiles import get_hostfiles_status
+
+    return await asyncio.to_thread(get_hostfiles_status, MMDVM_INI_PATH.parent, MOCK_MODE)
+
+
+@app.post("/api/hostfiles/update")
+async def api_update_hostfiles(payload: Optional[HostFilesUpdateRequest] = None):
+    from backend.hostfiles import update_host_files
+
+    targets = payload.targets if payload and payload.targets else ["ysf", "p25", "nxdn"]
+    return await asyncio.to_thread(
+        update_host_files,
+        MMDVM_INI_PATH.parent,
+        targets,
+        _restart_unit_if_available,
+        MOCK_MODE,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Cross-Mode Bridges (YSF2DMR, DMR2YSF, YSF2P25, YSF2NXDN, DMR2NXDN)
 # ---------------------------------------------------------------------------
 class Ysf2DmrPayload(BaseModel):
@@ -1800,7 +1829,7 @@ def _apply_mode_connection(mode: str, raw_target: Optional[str], slot: Optional[
         if not ysf_ini.is_file():
             raise HTTPException(status_code=404, detail="YSFGateway.ini not found.")
         if raw_target is None:
-            _patch_ini_file(ysf_ini, {"Network": {"Startup": ""}})
+            _patch_ini_file(ysf_ini, {"Network": {"Startup": "", "Revert": "0"}})
             _restart_unit_if_available("ysfgateway.service")
             state.connection_updated_at["ysf"] = now_iso
             if MOCK_MODE:
@@ -1812,7 +1841,11 @@ def _apply_mode_connection(mode: str, raw_target: Optional[str], slot: Optional[
                 status_code=400,
                 detail="YSF room/reflector must be 1-32 characters (letters, digits, spaces, ., _, -).",
             )
-        _patch_ini_file(ysf_ini, {"Network": {"Startup": room}})
+        ysf_updates: dict[str, dict[str, str]] = {"Network": {"Startup": room, "Revert": "1"}}
+        ysf_json_path = cfg_dir / "YSFHosts.json"
+        if ysf_json_path.is_file() and ysf_json_path.stat().st_size > 20:
+            ysf_updates["YSF Network"] = {"Enable": "1", "Hosts": str(ysf_json_path)}
+        _patch_ini_file(ysf_ini, ysf_updates)
         _restart_unit_if_available("ysfgateway.service")
         state.connection_updated_at["ysf"] = now_iso
         if MOCK_MODE:

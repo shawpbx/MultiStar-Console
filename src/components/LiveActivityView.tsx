@@ -1,9 +1,10 @@
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
-import { Link2, RotateCw, Search, Unlink } from 'lucide-react';
+import { Database, Link2, RotateCw, Search, Unlink } from 'lucide-react';
 import type {
   ConnectionsResponse,
   DigitalModeId,
   HeardEntry,
+  HostFilesUpdateResponse,
   MmdvmConfig,
   ModeGroup,
   ServiceStatus,
@@ -171,6 +172,8 @@ export function LiveActivityView({
   });
   const [dmrSlot, setDmrSlot] = useState<1 | 2>(2);
   const [busyMode, setBusyMode] = useState<DigitalModeId | null>(null);
+  const [updatingHosts, setUpdatingHosts] = useState(false);
+  const [hostUpdateNotice, setHostUpdateNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     if (!connections) return;
@@ -227,6 +230,65 @@ export function LiveActivityView({
         return config.modes.p25;
       case 'nxdn':
         return config.modes.nxdn;
+    }
+  };
+
+  const isModeNetEnabledInConfig = (mode: DigitalModeId): boolean => {
+    if (!config) return false;
+    switch (mode) {
+      case 'dmr':
+        return config.modes.dmrNetwork;
+      case 'ysf':
+        return config.modes.ysfNetwork;
+      case 'dstar':
+        return config.modes.dstarNetwork;
+      case 'p25':
+        return config.modes.p25Network;
+      case 'nxdn':
+        return config.modes.nxdnNetwork;
+    }
+  };
+
+  const handleUpdateHostFiles = async () => {
+    setUpdatingHosts(true);
+    setHostUpdateNotice(null);
+    try {
+      const res = await fetch('/api/hostfiles/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data: HostFilesUpdateResponse & { detail?: string } = await res.json().catch(() => ({
+        ok: false,
+        results: [],
+        status: { configDir: '', files: [], mockMode: false },
+      }));
+      if (!res.ok) {
+        throw new Error(data.detail || `HTTP ${res.status}`);
+      }
+      const okParts = (data.results || [])
+        .filter((r) => r.ok)
+        .map((r) => `${r.mode.toUpperCase()} (${r.entries.toLocaleString()})`);
+      const errParts = (data.results || [])
+        .filter((r) => !r.ok)
+        .map((r) => `${r.mode.toUpperCase()}: ${r.error || 'failed'}`);
+      setHostUpdateNotice({
+        ok: Boolean(data.ok),
+        text: data.ok
+          ? okParts.length > 0
+            ? `Updated ${okParts.join(' · ')}${data.simulated ? ' (Simulated)' : ''}.`
+            : 'Updated YSF, P25, and NXDN host files.'
+          : errParts.length > 0
+            ? `Update incomplete — ${errParts.join('; ')}`
+            : 'One or more host files failed to update.',
+      });
+    } catch (err) {
+      setHostUpdateNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Unable to update reflector host files.',
+      });
+    } finally {
+      setUpdatingHosts(false);
     }
   };
 
@@ -364,11 +426,20 @@ export function LiveActivityView({
               Link or unlink a target talkgroup or reflector for each digital voice mode.
             </p>
           </div>
-          <div className="flex items-center gap-2 text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap">
             <span>{loadingConnections ? 'Loading…' : `${linkedCount} of 5 linked`}</span>
             <span className="text-slate-600" aria-hidden="true">
               ·
             </span>
+            <button
+              type="button"
+              disabled={updatingHosts}
+              onClick={() => void handleUpdateHostFiles()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 font-sans text-xs font-medium rounded-md border border-[#243247] bg-[#0D131D] text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+            >
+              <Database className={`h-3 w-3 text-cyan-400 ${updatingHosts ? 'animate-pulse' : ''}`} />
+              <span>{updatingHosts ? 'Updating Hosts…' : 'Update Host Files'}</span>
+            </button>
             <button
               type="button"
               onClick={onOpenConfig}
@@ -379,10 +450,30 @@ export function LiveActivityView({
           </div>
         </div>
 
+        {hostUpdateNotice && (
+          <div
+            className={`px-5 py-2 border-b border-[#1F2A3C] text-xs flex items-center justify-between gap-3 ${
+              hostUpdateNotice.ok
+                ? 'bg-emerald-950/20 text-emerald-300'
+                : 'bg-rose-950/25 text-rose-300'
+            }`}
+          >
+            <span>{hostUpdateNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setHostUpdateNotice(null)}
+              className="text-slate-400 hover:text-slate-200 text-[11px] font-medium shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         <div className="divide-y divide-[#1A2434]">
           {DIGITAL_MODE_SPECS.map((spec) => {
             const conn = connections?.modes[spec.id];
             const enabledInConfig = isModeEnabledInConfig(spec.id);
+            const netEnabledInConfig = isModeNetEnabledInConfig(spec.id);
             const isBusy = busyMode === spec.id;
             const currentValue = draftTargets[spec.id] ?? '';
             const isLinked = Boolean(conn?.connected && conn.target);
@@ -399,8 +490,16 @@ export function LiveActivityView({
                     <div className={`font-mono text-xs font-semibold ${getModeTextClass(spec.modeGroup)}`}>
                       {spec.label}
                     </div>
-                    <div className="text-[11px] text-slate-500 mt-0.5 whitespace-nowrap">
-                      {enabledInConfig ? 'Mode enabled' : 'Mode off in Setup'}
+                    <div
+                      className={`text-[11px] mt-0.5 whitespace-nowrap ${
+                        enabledInConfig && !netEnabledInConfig ? 'text-amber-400' : 'text-slate-500'
+                      }`}
+                    >
+                      {!enabledInConfig
+                        ? 'Mode off in Setup'
+                        : !netEnabledInConfig
+                          ? 'Net off in Setup'
+                          : 'Mode + Net on'}
                     </div>
                   </div>
 

@@ -63,6 +63,40 @@ export interface SystemUpdateStatus {
   mockMode: boolean;
 }
 
+export interface HostFileInfo {
+  key: 'ysfJson' | 'ysfTxt' | 'p25' | 'nxdn' | 'fcs';
+  filename: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  sizeBytes: number;
+  entryCount: number;
+  updatedAt: string | null;
+  simulated?: boolean;
+}
+
+export interface HostFilesStatus {
+  configDir: string;
+  files: HostFileInfo[];
+  mockMode: boolean;
+}
+
+export interface HostFileUpdateItem {
+  mode: 'ysf' | 'p25' | 'nxdn';
+  ok: boolean;
+  entries: number;
+  source: string | null;
+  files: string[];
+  error: string | null;
+}
+
+export interface HostFilesUpdateResponse {
+  ok: boolean;
+  simulated?: boolean;
+  results: HostFileUpdateItem[];
+  status: HostFilesStatus;
+}
+
 export interface ModeToggles {
   dmr: boolean;
   ysf: boolean;
