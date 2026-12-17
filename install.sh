@@ -191,6 +191,9 @@ if ! id -u multistarconsole >/dev/null 2>&1; then
   useradd --system --gid mmdvm --no-create-home --shell /usr/sbin/nologin multistarconsole
 fi
 usermod -aG mmdvm,dialout,tty multistarconsole
+if getent group gpio >/dev/null; then
+  usermod -aG gpio multistarconsole
+fi
 if getent group i2c >/dev/null; then
   usermod -aG i2c multistarconsole
 fi

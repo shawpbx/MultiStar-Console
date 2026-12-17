@@ -226,6 +226,7 @@ class OledConfig(BaseModel):
 
 class MmdvmConfigPayload(BaseModel):
     callsign: str = Field(..., min_length=3, max_length=12)
+    ysfSuffix: str = Field("", max_length=4)
     dmrId: int = Field(..., ge=1, le=16777215)
     duplex: bool = False
     display: Literal["None", "OLED"] = "None"
@@ -251,6 +252,14 @@ class MmdvmConfigPayload(BaseModel):
         cleaned = v.strip().upper()
         if not CALLSIGN_RE.match(cleaned):
             raise ValueError("Callsign must be 3-12 alphanumeric characters (A-Z, 0-9, /, -).")
+        return cleaned
+
+    @field_validator("ysfSuffix")
+    @classmethod
+    def validate_ysf_suffix(cls, v: str) -> str:
+        cleaned = v.strip().upper()
+        if cleaned and not re.match(r"^[A-Z0-9]{1,4}$", cleaned):
+            raise ValueError("YSF Suffix must be blank or 1-4 alphanumeric characters (A-Z, 0-9).")
         return cleaned
 
     @field_validator("location", "description")
@@ -314,9 +323,21 @@ def read_config_dict() -> dict:
     raw_display = parser.get("General", "Display", fallback="None").strip()
     display_mode = "OLED" if raw_display.lower() == "oled" else "None"
 
+    ysf_suffix = ""
+    ysf_ini_path = MMDVM_INI_PATH.parent / "YSFGateway.ini"
+    if ysf_ini_path.is_file():
+        ysf_parser = configparser.ConfigParser(interpolation=None)
+        ysf_parser.optionxform = str
+        try:
+            ysf_parser.read(ysf_ini_path, encoding="utf-8")
+            ysf_suffix = ysf_parser.get("General", "Suffix", fallback="").strip().upper()[:4]
+        except configparser.Error:
+            ysf_suffix = ""
+
     return {
         "iniPath": str(MMDVM_INI_PATH),
         "callsign": parser.get("General", "Callsign", fallback="N0CALL").strip(),
+        "ysfSuffix": ysf_suffix,
         "dmrId": _get_int(parser, "General", "Id", 1234567),
         "duplex": _get_bool(parser, "General", "Duplex", False),
         "display": display_mode,
@@ -560,7 +581,11 @@ def _sync_gateway_station_identity(payload: MmdvmConfigPayload) -> None:
     _patch_ini_file(
         cfg_dir / "YSFGateway.ini",
         {
-            "General": {"Callsign": payload.callsign, "Id": str(payload.dmrId)},
+            "General": {
+                "Callsign": payload.callsign,
+                "Suffix": payload.ysfSuffix,
+                "Id": str(payload.dmrId),
+            },
             "Info": {
                 "RXFrequency": str(payload.rxFrequency),
                 "TXFrequency": str(payload.txFrequency),
@@ -879,10 +904,11 @@ async def api_get_config():
 async def api_update_config(payload: MmdvmConfigPayload):
     write_config_preserving_comments(payload)
     if not MOCK_MODE:
-        try:
-            _run_systemctl_control("restart", "multistarconsole-oled.service")
-        except Exception:
-            pass
+        for unit in ("multistarconsole-oled.service", "ysfgateway.service"):
+            try:
+                _run_systemctl_control("restart", unit)
+            except Exception:
+                pass
     return {"ok": True, "config": read_config_dict()}
 
 

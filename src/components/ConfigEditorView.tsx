@@ -543,6 +543,11 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
       setValidationError('Callsign must be 3 to 12 characters (letters, numbers, / or -).');
       return;
     }
+    const cleanedYsfSuffix = (form.ysfSuffix ?? '').trim().toUpperCase();
+    if (cleanedYsfSuffix && !/^[A-Z0-9]{1,4}$/.test(cleanedYsfSuffix)) {
+      setValidationError('YSF Suffix must be blank or 1 to 4 letters/numbers (e.g. RPT, ND, HS).');
+      return;
+    }
     if (!Number.isInteger(form.dmrId) || form.dmrId < 1 || form.dmrId > 16777215) {
       setValidationError('DMR ID must be an integer between 1 and 16777215.');
       return;
@@ -577,6 +582,7 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
         {
           ...form,
           callsign: cleanedCallsign,
+          ysfSuffix: cleanedYsfSuffix,
           modem: { ...form.modem, uartPort: cleanedPort },
           dmrNetwork: {
             ...dmrNetFields,
@@ -670,11 +676,12 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
           <div>
             <h3 className="text-sm font-semibold text-slate-100">Station Identity</h3>
             <p className="mt-0.5 text-xs text-slate-400">
-              Writes to the <span className="font-mono text-slate-300">[General]</span> section of MMDVM.ini.
+              Writes to the <span className="font-mono text-slate-300">[General]</span> section of MMDVM.ini and{' '}
+              <span className="font-mono text-slate-300">Suffix=</span> in YSFGateway.ini.
             </p>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-5">
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-slate-300">Callsign</span>
               <input
@@ -684,6 +691,18 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                 maxLength={12}
                 required
                 className="w-full h-10 px-3 font-mono text-sm bg-[#0B1018] border border-[#243247] rounded-md text-slate-100 focus:outline-none focus:border-cyan-500"
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-300">YSF Suffix</span>
+              <input
+                type="text"
+                value={form.ysfSuffix ?? ''}
+                onChange={(e) => updateField('ysfSuffix', e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+                maxLength={4}
+                placeholder="RPT"
+                className="w-full h-10 px-3 font-mono text-sm bg-[#0B1018] border border-[#243247] rounded-md text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-cyan-500"
               />
             </label>
 

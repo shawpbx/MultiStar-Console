@@ -315,9 +315,21 @@ function readConfigFromDisk() {
   const rawDisplay = (s['General']?.['Display'] || 'None').trim();
   const displayMode: 'None' | 'OLED' = rawDisplay.toLowerCase() === 'oled' ? 'OLED' : 'None';
 
+  let ysfSuffix = '';
+  const ysfIniPath = path.join(path.dirname(MMDVM_INI_PATH), 'YSFGateway.ini');
+  if (fs.existsSync(ysfIniPath)) {
+    try {
+      const ysfSections = parseIniToSections(fs.readFileSync(ysfIniPath, 'utf-8'));
+      ysfSuffix = (ysfSections['General']?.['Suffix'] || '').trim().toUpperCase().slice(0, 4);
+    } catch {
+      ysfSuffix = '';
+    }
+  }
+
   return {
     iniPath: MMDVM_INI_PATH,
     callsign: s['General']?.['Callsign'] || 'N0CALL',
+    ysfSuffix,
     dmrId: getInt('General', 'Id', 1234567),
     duplex: getBool('General', 'Duplex', false),
     display: displayMode,
@@ -392,6 +404,10 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
   const callsign = sanitizeIniString(body.callsign, 12).toUpperCase();
   if (!CALLSIGN_RE.test(callsign)) {
     throw new Error('Callsign must be 3-12 characters (A-Z, 0-9, /, -).');
+  }
+  const ysfSuffix = sanitizeIniString(body.ysfSuffix ?? '', 4).toUpperCase();
+  if (ysfSuffix && !/^[A-Z0-9]{1,4}$/.test(ysfSuffix)) {
+    throw new Error('YSF Suffix must be blank or 1-4 alphanumeric characters (A-Z, 0-9).');
   }
   const dmrId = Number(body.dmrId);
   if (!Number.isInteger(dmrId) || dmrId < 1 || dmrId > 16777215) {
@@ -587,6 +603,34 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
   }
 
   fs.writeFileSync(MMDVM_INI_PATH, output.join('\n').replace(/\n*$/, '\n'), 'utf-8');
+
+  const cfgDir = path.dirname(MMDVM_INI_PATH);
+  const ysfIniPath = path.join(cfgDir, 'YSFGateway.ini');
+  if (fs.existsSync(ysfIniPath)) {
+    patchIniFilePreservingComments(ysfIniPath, {
+      General: {
+        Callsign: callsign,
+        Suffix: ysfSuffix,
+        Id: String(dmrId),
+      },
+      Info: {
+        RXFrequency: String(rxFrequency),
+        TXFrequency: String(txFrequency),
+        Power: String(power),
+        Latitude: latitude.toFixed(4),
+        Longitude: longitude.toFixed(4),
+        Height: String(height),
+        Name: location,
+        Description: description,
+      },
+    });
+  }
+  for (const gwFile of ['P25Gateway.ini', 'NXDNGateway.ini']) {
+    const gwPath = path.join(cfgDir, gwFile);
+    if (fs.existsSync(gwPath)) {
+      patchIniFilePreservingComments(gwPath, { General: { Callsign: callsign } });
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

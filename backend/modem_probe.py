@@ -445,6 +445,66 @@ def _build_diagnostic_hints(
     return hints
 
 
+def reset_stm32_gpio_hat() -> dict[str, Any]:
+    """Pulse Raspberry Pi GPIO 20 (STM32 BOOT0=LOW) and GPIO 21 (STM32 NRST LOW->HIGH).
+
+    Many generic MMDVM_HS GPIO hats (STM32F103C8T6 + ADF7021) latch up during Pi boot
+    or soft reboots until BOOT0 is held LOW and NRST is pulsed cleanly.
+    """
+    pi_model = _read_pi_model()
+    if not pi_model or "Raspberry Pi" not in pi_model:
+        return {"attempted": False, "ok": False, "tool": None, "reason": "Not a Raspberry Pi"}
+
+    tool = "pinctrl" if shutil.which("pinctrl") else ("raspi-gpio" if shutil.which("raspi-gpio") else None)
+    if not tool:
+        return {"attempted": False, "ok": False, "tool": None, "reason": "pinctrl/raspi-gpio not installed"}
+
+    try:
+        steps_before = [
+            [tool, "set", "20", "op", "dl"],  # BOOT0 = LOW (normal firmware run mode)
+            [tool, "set", "21", "op", "dl"],  # NRST = LOW (assert STM32 reset)
+        ]
+        for cmd in steps_before:
+            rc, out = _run_cmd(cmd, timeout=2.0)
+            if rc != 0:
+                return {"attempted": True, "ok": False, "tool": tool, "reason": out or f"{tool} exited {rc}"}
+
+        time.sleep(0.15)
+        rc, out = _run_cmd([tool, "set", "21", "op", "dh"], timeout=2.0)  # NRST = HIGH (release reset)
+        if rc != 0:
+            return {"attempted": True, "ok": False, "tool": tool, "reason": out or f"{tool} exited {rc}"}
+
+        time.sleep(0.50)  # Wait for STM32F103 + ADF7021 firmware initialization
+        return {"attempted": True, "ok": True, "tool": tool, "reason": "STM32 GPIO 20/21 reset pulse completed"}
+    finally:
+        # Always release GPIO 20 & 21 back to inputs so pins are never left driven
+        _run_cmd([tool, "set", "20", "ip"], timeout=2.0)
+        _run_cmd([tool, "set", "21", "ip"], timeout=2.0)
+
+
+def _read_configured_uart_port(ini_path: str) -> Optional[str]:
+    """Read [Modem] UARTPort from an MMDVM.ini file without external dependencies."""
+    p = Path(ini_path)
+    if not p.is_file():
+        return None
+    in_modem = False
+    try:
+        for raw_line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_modem = line[1:-1].strip().lower() == "modem"
+                continue
+            if in_modem and "=" in line:
+                key, val = line.split("=", 1)
+                if key.strip().lower() == "uartport":
+                    return val.strip()
+    except OSError:
+        return None
+    return None
+
+
 def probe_modems(
     *,
     preferred_port: Optional[str] = None,
@@ -496,6 +556,7 @@ def probe_modems(
                     "lines": ["[all]", "dtoverlay=uart0-pi5", "dtparam=i2c_arm=on"],
                 },
                 "mmdvmWasPaused": False,
+                "stm32Reset": {"attempted": False, "ok": False, "tool": None, "reason": "Not needed"},
             },
             "hints": [
                 f"Modem communication verified on {port} at {baud} baud (Simulated Mock Mode)."
@@ -526,6 +587,7 @@ def probe_modems(
         candidates = discover_candidate_ports(preferred_port=preferred_port)
         results: list[dict[str, Any]] = []
         detected: Optional[dict[str, Any]] = None
+        stm32_reset: dict[str, Any] = {"attempted": False, "ok": False, "tool": None, "reason": "Not needed"}
 
         for port in candidates:
             res = probe_single_port(port, baud_rates=baud_order)
@@ -539,6 +601,26 @@ def probe_modems(
                 }
 
         pi_model = _read_pi_model()
+        # If /dev/ttyAMA0 opened cleanly on a Raspberry Pi with zero reply, pulse GPIO 20/21
+        # (STM32 BOOT0=LOW + NRST) once and retry /dev/ttyAMA0 automatically.
+        if detected is None and pi_model and "Raspberry Pi" in pi_model:
+            ama0_idx = next(
+                (idx for idx, item in enumerate(results) if item["port"] == "/dev/ttyAMA0" and item["opened"]),
+                None,
+            )
+            if ama0_idx is not None:
+                stm32_reset = reset_stm32_gpio_hat()
+                if stm32_reset.get("ok"):
+                    retry_res = probe_single_port("/dev/ttyAMA0", baud_rates=baud_order)
+                    results[ama0_idx] = retry_res
+                    if retry_res.get("responded"):
+                        detected = {
+                            "port": retry_res["port"],
+                            "baudRate": retry_res["baudRate"],
+                            "protocolVersion": retry_res["protocolVersion"],
+                            "firmware": retry_res["firmware"],
+                        }
+
         serial0_target = _read_serial0_target()
         gpio_pins = _read_gpio_uart_pins()
         conflicting_services = _check_conflicting_services()
@@ -554,6 +636,10 @@ def probe_modems(
             configured_port=preferred_port,
             configured_baud=preferred_baud,
         )
+        if detected and stm32_reset.get("ok"):
+            hints.append(
+                "Modem woke up after pulsing STM32 GPIO 20 (BOOT0=LOW) and GPIO 21 (RESET). mmdvmhost.service now performs this reset automatically on startup."
+            )
 
         return {
             "ok": detected is not None,
@@ -567,6 +653,7 @@ def probe_modems(
                 "conflictingServices": conflicting_services,
                 "configUart": config_uart,
                 "mmdvmWasPaused": mmdvm_was_active,
+                "stm32Reset": stm32_reset,
             },
             "hints": hints,
         }
@@ -579,6 +666,26 @@ def probe_modems(
 
 
 def main() -> int:
+    if "--reset-gpio-if-uart" in sys.argv:
+        idx = sys.argv.index("--reset-gpio-if-uart")
+        ini_path = (
+            sys.argv[idx + 1]
+            if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-")
+            else os.getenv("MMDVM_INI_PATH", "/etc/mmdvmhost/MMDVM.ini")
+        )
+        uart_port = _read_configured_uart_port(ini_path)
+        if uart_port not in ("/dev/ttyAMA0", "/dev/serial0"):
+            return 0
+        res = reset_stm32_gpio_hat()
+        if res.get("attempted"):
+            print(f"MMDVM STM32 GPIO 20/21 reset ({res.get('tool')}): {res.get('reason')}")
+        return 0 if res.get("ok") or not res.get("attempted") else 1
+
+    if "--reset-gpio" in sys.argv:
+        res = reset_stm32_gpio_hat()
+        print(f"MMDVM STM32 GPIO 20/21 reset ({res.get('tool')}): {res.get('reason')}")
+        return 0 if res.get("ok") else 1
+
     as_json = "--json" in sys.argv
     report = probe_modems(pause_mmdvm=True, mock_mode=False)
     if as_json:
@@ -593,6 +700,8 @@ def main() -> int:
         print(f"GPIO 14/15 ({diag['gpioPins']['tool']}):")
         for line in diag["gpioPins"]["lines"]:
             print(f"  {line}")
+    if diag.get("stm32Reset", {}).get("attempted"):
+        print(f"STM32 Reset:     {diag['stm32Reset'].get('reason')}")
     if diag["conflictingServices"]:
         print(f"Conflicts:       {', '.join(diag['conflictingServices'])}")
     print("")

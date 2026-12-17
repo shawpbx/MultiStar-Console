@@ -9,6 +9,7 @@ User=mmdvm
 Group=mmdvm
 SupplementaryGroups=dialout tty
 WorkingDirectory=/var/log/mmdvm
+ExecStartPre=+-/opt/multistarconsole/venv/bin/python /opt/multistarconsole/backend/modem_probe.py --reset-gpio-if-uart /etc/mmdvmhost/MMDVM.ini
 ExecStart=/usr/local/bin/MMDVMHost /etc/mmdvmhost/MMDVM.ini
 StandardOutput=append:/var/log/mmdvm/mmdvmhost-stdout.log
 StandardError=append:/var/log/mmdvm/mmdvmhost-stderr.log

@@ -172,6 +172,7 @@ export interface DmrNetworkSavePayload {
 export interface MmdvmConfig {
   iniPath: string;
   callsign: string;
+  ysfSuffix: string;
   dmrId: number;
   duplex: boolean;
   display: 'None' | 'OLED';
