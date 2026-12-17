@@ -9,6 +9,8 @@ User=mmdvm
 Group=mmdvm
 WorkingDirectory=/var/log/mmdvm
 ExecStart=/usr/local/bin/P25Gateway /etc/mmdvmhost/P25Gateway.ini
+StandardOutput=append:/var/log/mmdvm/p25gateway-stdout.log
+StandardError=append:/var/log/mmdvm/p25gateway-stderr.log
 Restart=on-failure
 RestartSec=5
 

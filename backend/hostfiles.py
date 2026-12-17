@@ -133,16 +133,30 @@ def _parse_ysf_txt_to_reflectors(txt: str) -> list[dict[str, Any]]:
             user_count = 0
 
         is_ipv6 = ":" in host and "." not in host
+        country = ""
+        use_xx_prefix = False
+        short_name = name or designator
+        prefix_match = re.match(r"^([A-Za-z]{2})-(.+)$", short_name)
+        if prefix_match:
+            prefix = prefix_match.group(1).upper()
+            rest = prefix_match.group(2).strip()
+            if rest:
+                if prefix == "XX":
+                    use_xx_prefix = True
+                    short_name = rest
+                else:
+                    country = prefix
+                    short_name = rest
         reflectors.append(
             {
                 "designator": designator,
-                "name": name or designator,
+                "name": short_name,
                 "description": description or name or designator,
-                "country": "",
+                "country": country,
                 "ipv4": "" if is_ipv6 else host,
                 "ipv6": host if is_ipv6 else "",
                 "port": port,
-                "use_xx_prefix": False,
+                "use_xx_prefix": use_xx_prefix,
                 "user_count": max(0, user_count),
             }
         )
@@ -185,20 +199,97 @@ def _normalize_ysf_json(raw_json_text: str) -> Optional[list[dict[str, Any]]]:
         except (TypeError, ValueError):
             user_count = 0
 
-        reflectors.append(
-            {
-                "designator": designator,
-                "name": name,
-                "description": description,
-                "country": country,
-                "ipv4": ipv4,
-                "ipv6": ipv6,
-                "port": port,
-                "use_xx_prefix": bool(entry.get("use_xx_prefix", False)),
-                "user_count": max(0, user_count),
-            }
-        )
+        dns = str(entry.get("dns") or "").strip()
+        item_obj: dict[str, Any] = {
+            "designator": designator,
+            "name": name,
+            "description": description,
+            "country": country,
+            "ipv4": ipv4,
+            "ipv6": ipv6,
+            "port": port,
+            "use_xx_prefix": bool(entry.get("use_xx_prefix", False)),
+            "user_count": max(0, user_count),
+        }
+        if dns:
+            item_obj["dns"] = dns
+        reflectors.append(item_obj)
     return reflectors if reflectors else None
+
+
+def format_ysf_gateway_name(ref: dict[str, Any]) -> str:
+    """Build the exact reflector name string that g4klx YSFGateway findByName() expects."""
+    name = str(ref.get("name") or ref.get("designator") or "").strip()
+    country = str(ref.get("country") or "").strip().upper()
+    use_xx = bool(ref.get("use_xx_prefix", False))
+    if use_xx:
+        return name if name.upper().startswith("XX-") else f"XX-{name}"
+    if country and not name.upper().startswith(f"{country}-"):
+        return f"{country}-{name}"
+    return name
+
+
+def load_ysf_reflectors(config_dir: Path) -> list[dict[str, Any]]:
+    """Load reflectors from YSFHosts.json (preferred) or fall back to YSFHosts.txt."""
+    json_path = config_dir / "YSFHosts.json"
+    if json_path.is_file() and json_path.stat().st_size > 2:
+        try:
+            refs = _normalize_ysf_json(json_path.read_text(encoding="utf-8", errors="ignore"))
+            if refs:
+                return refs
+        except OSError:
+            pass
+    txt_path = config_dir / "YSFHosts.txt"
+    if txt_path.is_file() and txt_path.stat().st_size > 2:
+        try:
+            return _parse_ysf_txt_to_reflectors(txt_path.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            pass
+    return []
+
+
+def resolve_ysf_target(config_dir: Path, raw_target: str) -> tuple[str, Optional[str], Optional[str]]:
+    """Resolve a user-entered YSF reflector ID (e.g. '95100') or name into YSFGateway's Startup= format.
+
+    Returns (resolved_startup_name, matched_designator, error_message).
+    """
+    cleaned = raw_target.strip()
+    upper = cleaned.upper()
+    # Built-in local / FCS targets pass straight through
+    if upper in {"PARROT", "YSF2DMR", "YSF2NXDN", "YSF2P25"} or upper.startswith("FCS"):
+        return (cleaned, None, None)
+
+    refs = load_ysf_reflectors(config_dir)
+    if cleaned.isdigit():
+        if not refs:
+            return (
+                cleaned,
+                None,
+                f"YSFHosts.json is empty. Click 'Update Host Files' first so YSF reflector #{cleaned} can be resolved to its YSFGateway reflector name.",
+            )
+        stripped_id = cleaned.lstrip("0") or "0"
+        for ref in refs:
+            desig = str(ref.get("designator") or "").strip()
+            if desig == cleaned or (desig.isdigit() and (desig.lstrip("0") or "0") == stripped_id):
+                return (format_ysf_gateway_name(ref), desig, None)
+        return (
+            cleaned,
+            None,
+            f"YSF reflector #{cleaned} was not found in YSFHosts.json ({len(refs)} reflectors loaded). Click 'Update Host Files' or enter the Country-Name directly (e.g. US-AmericaLink).",
+        )
+
+    if refs:
+        lower = cleaned.lower()
+        for ref in refs:
+            full_name = format_ysf_gateway_name(ref)
+            if full_name.lower() == lower:
+                return (full_name, str(ref.get("designator") or "") or None, None)
+        for ref in refs:
+            bare_name = str(ref.get("name") or "").strip()
+            if bare_name.lower() == lower:
+                return (format_ysf_gateway_name(ref), str(ref.get("designator") or "") or None, None)
+
+    return (cleaned, None, None)
 
 
 def _reflectors_to_ysf_txt(reflectors: list[dict[str, Any]]) -> str:
@@ -207,8 +298,9 @@ def _reflectors_to_ysf_txt(reflectors: list[dict[str, Any]]) -> str:
         host = ref.get("ipv4") or ref.get("ipv6") or ""
         if not host:
             continue
+        full_name = format_ysf_gateway_name(ref)
         lines.append(
-            f"{ref['designator']};{ref['name']};{ref['description']};{host};{ref['port']};{ref.get('user_count', 0)}"
+            f"{ref['designator']};{full_name};{ref['description']};{host};{ref['port']};{ref.get('user_count', 0)}"
         )
     return "\n".join(lines) + "\n"
 

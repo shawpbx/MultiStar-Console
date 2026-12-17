@@ -9,6 +9,8 @@ User=mmdvm
 Group=mmdvm
 WorkingDirectory=/var/log/mmdvm
 ExecStart=/usr/local/bin/YSFGateway /etc/mmdvmhost/YSFGateway.ini
+StandardOutput=append:/var/log/mmdvm/ysfgateway-stdout.log
+StandardError=append:/var/log/mmdvm/ysfgateway-stderr.log
 Restart=on-failure
 RestartSec=5
 

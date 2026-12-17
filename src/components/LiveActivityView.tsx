@@ -54,7 +54,7 @@ const DIGITAL_MODE_SPECS: ModeLinkSpec[] = [
     id: 'ysf',
     label: 'YSF',
     modeGroup: 'YSF',
-    placeholder: 'Reflector / Room (e.g. US-AmericaLink)',
+    placeholder: 'Room name or 5-digit ID (e.g. US-AmericaLink or 95100)',
     targetPrefix: '',
     inputMode: 'text',
     presets: [

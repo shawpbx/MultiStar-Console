@@ -136,6 +136,11 @@ systemctl daemon-reload
 write_state "completed" "restarting" "Updated to ${NEW_COMMIT} (${NEW_SUBJECT}). Restarting dashboard..." "${NEW_COMMIT}"
 
 systemctl restart multistarconsole-oled.service 2>/dev/null || true
+for gw in ysfgateway.service p25gateway.service nxdngateway.service; do
+  if systemctl is-active --quiet "${gw}" 2>/dev/null; then
+    systemctl restart "${gw}" 2>/dev/null || true
+  fi
+done
 
 # Restart the web service asynchronously after a short grace delay so the browser receives the final status
 if command -v systemd-run >/dev/null 2>&1; then

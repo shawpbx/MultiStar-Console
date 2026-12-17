@@ -9,6 +9,8 @@ User=mmdvm
 Group=mmdvm
 WorkingDirectory=/var/log/mmdvm
 ExecStart=/usr/local/bin/NXDNGateway /etc/mmdvmhost/NXDNGateway.ini
+StandardOutput=append:/var/log/mmdvm/nxdngateway-stdout.log
+StandardError=append:/var/log/mmdvm/nxdngateway-stderr.log
 Restart=on-failure
 RestartSec=5
 

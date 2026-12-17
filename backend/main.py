@@ -1841,6 +1841,14 @@ def _apply_mode_connection(mode: str, raw_target: Optional[str], slot: Optional[
                 status_code=400,
                 detail="YSF room/reflector must be 1-32 characters (letters, digits, spaces, ., _, -).",
             )
+        matched_id: Optional[str] = None
+        if not MOCK_MODE:
+            from backend.hostfiles import resolve_ysf_target
+
+            resolved_room, matched_id, resolve_err = resolve_ysf_target(cfg_dir, room)
+            if resolve_err:
+                raise HTTPException(status_code=400, detail=resolve_err)
+            room = resolved_room
         ysf_updates: dict[str, dict[str, str]] = {"Network": {"Startup": room, "Revert": "1"}}
         ysf_json_path = cfg_dir / "YSFHosts.json"
         if ysf_json_path.is_file() and ysf_json_path.stat().st_size > 20:
@@ -1850,6 +1858,8 @@ def _apply_mode_connection(mode: str, raw_target: Optional[str], slot: Optional[
         state.connection_updated_at["ysf"] = now_iso
         if MOCK_MODE:
             append_log_line(f"M: {ts} YSFGateway, linked to {room}")
+        if matched_id and raw_target.strip().isdigit():
+            return f"Resolved YSF #{matched_id} → {room} and linked YSFGateway."
         return f"Linked YSFGateway to {room}."
 
     if mode == "dstar":
