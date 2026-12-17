@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   ChevronDown,
   ChevronRight,
+  Download,
   FileCode2,
   Network,
   Play,
@@ -14,7 +15,14 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { CrossModeConfig, MmdvmConfig, NavTab, ServiceStatus, SetupSubTab } from '../types';
+import type {
+  CrossModeConfig,
+  MmdvmConfig,
+  NavTab,
+  ServiceStatus,
+  SetupSubTab,
+  SystemUpdateStatus,
+} from '../types';
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -24,6 +32,9 @@ interface SidebarProps {
   crossmode: CrossModeConfig | null;
   serviceBusy: boolean;
   onServiceAction: (action: 'start' | 'stop' | 'restart') => void;
+  updateState: SystemUpdateStatus | null;
+  updateBusy: boolean;
+  onGitHubUpdate: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -61,6 +72,9 @@ export function Sidebar({
   crossmode,
   serviceBusy,
   onServiceAction,
+  updateState,
+  updateBusy,
+  onGitHubUpdate,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -325,6 +339,42 @@ export function Sidebar({
             <RotateCw className={`h-3 w-3 text-cyan-400 shrink-0 ${serviceBusy ? 'animate-spin' : ''}`} />
             <span>Restart</span>
           </button>
+        </div>
+
+        {/* GitHub Update (Left Lower Panel) */}
+        <div className="pt-3 border-t border-[#1F2A3C] space-y-2">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-slate-500">GitHub</span>
+            <span className="font-mono text-slate-400 truncate max-w-[140px]">
+              {updateState?.currentCommit ? `rev ${updateState.currentCommit}` : 'shawpbx/MultiStar-Console'}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={updateBusy}
+            onClick={onGitHubUpdate}
+            className="w-full flex items-center justify-center gap-2 py-2 px-3 text-xs font-medium rounded-md border border-[#243247] bg-[#131A26] text-slate-200 hover:bg-[#1B2536] hover:border-cyan-500/40 disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-150 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+          >
+            {updateBusy ? (
+              <RotateCw className="h-3.5 w-3.5 text-cyan-400 shrink-0 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+            )}
+            <span>{updateBusy ? 'Updating from GitHub...' : 'GitHub Update'}</span>
+          </button>
+          {updateState?.message && (updateBusy || updateState.status === 'error' || updateState.status === 'completed') && (
+            <p
+              className={`text-[11px] leading-snug ${
+                updateState.status === 'error'
+                  ? 'text-rose-400'
+                  : updateState.status === 'completed'
+                    ? 'text-emerald-400'
+                    : 'text-slate-400'
+              }`}
+            >
+              {updateState.message}
+            </p>
+          )}
         </div>
       </div>
     </div>

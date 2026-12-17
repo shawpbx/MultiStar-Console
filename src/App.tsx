@@ -20,6 +20,7 @@ import type {
   NavTab,
   ServiceStatus,
   SetupSubTab,
+  SystemUpdateStatus,
 } from './types';
 
 interface ToastMessage {
@@ -54,6 +55,8 @@ export default function App() {
   const [logError, setLogError] = useState<string | null>(null);
 
   const [serviceBusy, setServiceBusy] = useState(false);
+  const [updateState, setUpdateState] = useState<SystemUpdateStatus | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const pushToast = useCallback((tone: 'success' | 'error', text: string) => {
@@ -106,11 +109,70 @@ export default function App() {
     }
   }, [pushToast]);
 
+  const fetchUpdateState = useCallback(async () => {
+    try {
+      const res = await fetch('/api/system/update');
+      if (!res.ok) return;
+      const data: SystemUpdateStatus = await res.json();
+      setUpdateState(data);
+      if (data.status === 'updating') {
+        setUpdateBusy(true);
+      }
+    } catch {
+      // Non-fatal on initial load
+    }
+  }, []);
+
   useEffect(() => {
     void fetchConfig();
     void fetchCrossmode();
     void fetchConnections();
-  }, [fetchConfig, fetchCrossmode, fetchConnections]);
+    void fetchUpdateState();
+  }, [fetchConfig, fetchCrossmode, fetchConnections, fetchUpdateState]);
+
+  useEffect(() => {
+    if (!updateBusy) return;
+    let cancelled = false;
+    let sawServerRestart = false;
+
+    const timer = window.setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch('/api/system/update');
+        if (!res.ok) return;
+        const data: SystemUpdateStatus = await res.json();
+        if (cancelled) return;
+        setUpdateState(data);
+
+        if (sawServerRestart && data.status !== 'updating') {
+          setUpdateBusy(false);
+          window.location.reload();
+          return;
+        }
+
+        if (data.status === 'completed') {
+          setUpdateBusy(false);
+          pushToast('success', data.message || 'MultiStarConsole updated from GitHub.');
+          if (!data.mockMode) {
+            window.setTimeout(() => {
+              window.location.reload();
+            }, 2500);
+          }
+        } else if (data.status === 'error') {
+          setUpdateBusy(false);
+          pushToast('error', data.message || 'GitHub update failed.');
+        }
+      } catch {
+        // Expected briefly while multistarconsole-web.service restarts after a real update
+        sawServerRestart = true;
+      }
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [updateBusy, pushToast]);
 
   // Real-time Server-Sent Events connection to MMDVM log tail
   useEffect(() => {
@@ -298,6 +360,41 @@ export default function App() {
     }
   };
 
+  const handleGitHubUpdate = async () => {
+    if (updateBusy) return;
+    setUpdateBusy(true);
+    try {
+      const res = await fetch('/api/system/update', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || 'Unable to start GitHub update');
+      }
+      if (data.state) {
+        setUpdateState(data.state);
+      }
+      pushToast('success', 'Pulling latest MultiStarConsole from GitHub...');
+    } catch (err) {
+      setUpdateBusy(false);
+      const msg = err instanceof Error ? err.message : 'GitHub update failed';
+      setUpdateState((prev) =>
+        prev
+          ? { ...prev, status: 'error', message: msg }
+          : {
+              status: 'error',
+              step: 'failed',
+              message: msg,
+              currentCommit: null,
+              remoteCommit: null,
+              updateAvailable: false,
+              repoUrl: 'https://github.com/shawpbx/MultiStar-Console.git',
+              updatedAt: new Date().toISOString(),
+              mockMode: false,
+            },
+      );
+      pushToast('error', msg);
+    }
+  };
+
   const isSetupView = activeTab === 'config' || activeTab === 'logs' || activeTab === 'install';
 
   return (
@@ -310,6 +407,9 @@ export default function App() {
         crossmode={crossmode}
         serviceBusy={serviceBusy}
         onServiceAction={(action) => void handleServiceAction(action)}
+        updateState={updateState}
+        updateBusy={updateBusy}
+        onGitHubUpdate={() => void handleGitHubUpdate()}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />

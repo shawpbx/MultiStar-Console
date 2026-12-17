@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# MultiStarConsole — Safe GitHub Self-Updater
+# Installed to /usr/local/sbin/multistarconsole-update (root:root, 0755)
+# Pulls latest code from https://github.com/shawpbx/MultiStar-Console.git,
+# rebuilds the Vite frontend, syncs Python/systemd files without overwriting
+# /etc/mmdvmhost/*.ini, and restarts MultiStarConsole services cleanly.
+# ==============================================================================
+set -euo pipefail
+
+REPO_URL="https://github.com/shawpbx/MultiStar-Console.git"
+REPO_BRANCH="main"
+INSTALL_DIR="/opt/multistarconsole"
+LOG_DIR="/var/log/mmdvm"
+STATE_FILE="${LOG_DIR}/multistarconsole-update.json"
+LOCK_FILE="/run/multistarconsole-update.lock"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Error: multistarconsole-update must run as root." >&2
+  exit 1
+fi
+
+mkdir -p "${LOG_DIR}"
+
+write_state() {
+  local status="$1"
+  local step="$2"
+  local message="$3"
+  local commit="${4:-}"
+  python3 - "${STATE_FILE}" "${status}" "${step}" "${message}" "${commit}" <<'PYEOF'
+import json, os, sys
+from datetime import datetime, timezone
+
+path, status, step, message, commit = sys.argv[1:6]
+payload = {
+    "status": status,
+    "step": step,
+    "message": message,
+    "commit": commit or None,
+    "updatedAt": datetime.now(timezone.utc).isoformat(),
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh)
+os.chmod(tmp, 0o664)
+os.replace(tmp, path)
+PYEOF
+  chown multistarconsole:mmdvm "${STATE_FILE}" 2>/dev/null || true
+}
+
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+  echo "Update already in progress." >&2
+  exit 1
+fi
+
+TMP_DIR="$(mktemp -d /tmp/multistarconsole-update.XXXXXX)"
+cleanup() {
+  rm -rf "${TMP_DIR}"
+}
+trap cleanup EXIT
+
+on_error() {
+  local line="$1"
+  write_state "error" "failed" "GitHub update failed at step (line ${line}). Check journalctl -u multistarconsole-web." ""
+}
+trap 'on_error $LINENO' ERR
+
+write_state "updating" "cloning" "Fetching latest code from github.com/shawpbx/MultiStar-Console..." ""
+
+git clone --depth 1 --branch "${REPO_BRANCH}" "${REPO_URL}" "${TMP_DIR}/repo" >/dev/null 2>&1
+NEW_COMMIT="$(git -C "${TMP_DIR}/repo" rev-parse --short HEAD)"
+NEW_SUBJECT="$(git -C "${TMP_DIR}/repo" log -1 --pretty=%s | tr -d '\r\n' | cut -c1-80)"
+
+OLD_REQ_HASH=""
+OLD_PKG_HASH=""
+[[ -f "${INSTALL_DIR}/backend/requirements.txt" ]] && OLD_REQ_HASH="$(sha256sum "${INSTALL_DIR}/backend/requirements.txt" | awk '{print $1}')"
+[[ -f "${INSTALL_DIR}/package.json" ]] && OLD_PKG_HASH="$(sha256sum "${INSTALL_DIR}/package.json" | awk '{print $1}')"
+
+write_state "updating" "syncing" "Syncing MultiStarConsole files (${NEW_COMMIT})..." "${NEW_COMMIT}"
+
+rsync -a --delete \
+  --exclude '.git' \
+  --exclude 'node_modules' \
+  --exclude 'dist' \
+  --exclude 'venv' \
+  --exclude 'logs' \
+  --exclude '.git-commit' \
+  "${TMP_DIR}/repo/" "${INSTALL_DIR}/"
+
+printf '%s\n' "${NEW_COMMIT}" > "${INSTALL_DIR}/.git-commit"
+
+NEW_REQ_HASH="$(sha256sum "${INSTALL_DIR}/backend/requirements.txt" | awk '{print $1}')"
+if [[ "${OLD_REQ_HASH}" != "${NEW_REQ_HASH}" ]]; then
+  write_state "updating" "python" "Updating Python dependencies..." "${NEW_COMMIT}"
+  "${INSTALL_DIR}/venv/bin/pip" install --no-cache-dir -r "${INSTALL_DIR}/backend/requirements.txt" >/dev/null
+fi
+
+NEW_PKG_HASH="$(sha256sum "${INSTALL_DIR}/package.json" | awk '{print $1}')"
+pushd "${INSTALL_DIR}" >/dev/null
+if [[ "${OLD_PKG_HASH}" != "${NEW_PKG_HASH}" || ! -d "${INSTALL_DIR}/node_modules" ]]; then
+  write_state "updating" "npm" "Installing frontend packages..." "${NEW_COMMIT}"
+  npm install --no-audit --no-fund --legacy-peer-deps >/dev/null
+fi
+
+write_state "updating" "building" "Building MultiStarConsole web UI (${NEW_COMMIT})..." "${NEW_COMMIT}"
+MEM_TOTAL_MB="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)"
+if [[ "${MEM_TOTAL_MB}" -lt 2048 ]]; then
+  NODE_OPTIONS="--max-old-space-size=768" npm run build >/dev/null
+else
+  npm run build >/dev/null
+fi
+popd >/dev/null
+
+chown -R multistarconsole:mmdvm "${INSTALL_DIR}"
+
+write_state "updating" "systemd" "Updating systemd units and helper scripts..." "${NEW_COMMIT}"
+for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service p25gateway.service nxdngateway.service; do
+  if [[ -f "${INSTALL_DIR}/systemd/${unit}" ]]; then
+    install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
+  fi
+done
+if [[ -f "${INSTALL_DIR}/scripts/update-from-github.sh" ]]; then
+  install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/update-from-github.sh" /usr/local/sbin/multistarconsole-update
+fi
+systemctl daemon-reload
+
+write_state "completed" "restarting" "Updated to ${NEW_COMMIT} (${NEW_SUBJECT}). Restarting dashboard..." "${NEW_COMMIT}"
+
+systemctl restart multistarconsole-oled.service 2>/dev/null || true
+
+# Restart the web service asynchronously after a short grace delay so the browser receives the final status
+if command -v systemd-run >/dev/null 2>&1; then
+  systemd-run --on-active=1s --unit="multistarconsole-web-restart-$(date +%s)" /usr/bin/systemctl restart multistarconsole-web.service >/dev/null 2>&1 || \
+    (sleep 1.5 && systemctl restart multistarconsole-web.service) &
+else
+  (sleep 1.5 && systemctl restart multistarconsole-web.service) &
+fi

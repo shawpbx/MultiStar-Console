@@ -448,6 +448,10 @@ if [[ "${SCRIPT_DIR}" != "${INSTALL_DIR}" ]]; then
     "${SCRIPT_DIR}/" "${INSTALL_DIR}/"
 fi
 
+if [[ -d "${SCRIPT_DIR}/.git" ]]; then
+  git -C "${SCRIPT_DIR}" rev-parse --short HEAD > "${INSTALL_DIR}/.git-commit" 2>/dev/null || true
+fi
+
 log "Creating Python virtual environment in ${INSTALL_DIR}/venv..."
 python3 -m venv "${INSTALL_DIR}/venv"
 "${INSTALL_DIR}/venv/bin/pip" install --upgrade pip
@@ -464,6 +468,10 @@ fi
 popd >/dev/null
 
 chown -R multistarconsole:mmdvm "${INSTALL_DIR}"
+
+if [[ -f "${INSTALL_DIR}/scripts/update-from-github.sh" ]]; then
+  install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/update-from-github.sh" /usr/local/sbin/multistarconsole-update
+fi
 
 # ---------------------------------------------------------------------------
 # 8. Install systemd Units & Scoped sudoers Policy
@@ -507,6 +515,7 @@ fi
 SUDOERS_TMP="${BUILD_DIR}/multistarconsole.sudoers"
 cat > "${SUDOERS_TMP}" <<'EOF'
 # Allow multistarconsole web service to start/stop/restart ONLY MultiStarConsole radio services
+# and invoke the root-owned GitHub self-updater with no arguments.
 Defaults:multistarconsole !requiretty
 Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /usr/bin/systemctl start mmdvmhost.service, \
@@ -568,7 +577,8 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /bin/systemctl restart ysf2nxdn.service, \
   /bin/systemctl start dmr2nxdn.service, \
   /bin/systemctl stop dmr2nxdn.service, \
-  /bin/systemctl restart dmr2nxdn.service
+  /bin/systemctl restart dmr2nxdn.service, \
+  /usr/local/sbin/multistarconsole-update ""
 
 multistarconsole ALL=(root) NOPASSWD: MULTISTARCONSOLE_SYSTEMCTL
 EOF

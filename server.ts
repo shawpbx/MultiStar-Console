@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,6 +57,11 @@ if (!ALLOWED_SYSTEMD_UNITS.has(MMDVM_SERVICE)) {
 // Strict allowlist for inspectable installer, systemd, config & backend files in the UI
 const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPath: string }> = {
   'install.sh': { label: 'install.sh', language: 'bash', relPath: 'install.sh' },
+  'scripts/update-from-github.sh': {
+    label: 'scripts/update-from-github.sh',
+    language: 'bash',
+    relPath: 'scripts/update-from-github.sh',
+  },
   'systemd/multistarconsole-web.service': {
     label: 'systemd/multistarconsole-web.service',
     language: 'ini',
@@ -2284,6 +2289,169 @@ async function startServer() {
     } catch (err) {
       res.status(503).json({ detail: err instanceof Error ? err.message : 'systemctl command failed' });
     }
+  });
+
+  // 6b. GitHub Self-Update (https://github.com/shawpbx/MultiStar-Console)
+  const GITHUB_REPO_URL = 'https://github.com/shawpbx/MultiStar-Console.git';
+  const UPDATER_BIN = '/usr/local/sbin/multistarconsole-update';
+  const UPDATE_STATE_FILE = path.join(MMDVM_LOG_DIR, 'multistarconsole-update.json');
+  const mockUpdateState: {
+    status: 'idle' | 'updating' | 'completed' | 'error';
+    step: string;
+    message: string;
+    commit: string | null;
+    updatedAt: string | null;
+  } = {
+    status: 'idle',
+    step: 'idle',
+    message: '',
+    commit: null,
+    updatedAt: null,
+  };
+
+  const readLocalCommit = async (): Promise<string | null> => {
+    const commitFile = path.join(ROOT_DIR, '.git-commit');
+    if (fs.existsSync(commitFile)) {
+      try {
+        const val = fs.readFileSync(commitFile, 'utf-8').trim();
+        if (val) return val.slice(0, 12);
+      } catch {
+        // ignore
+      }
+    }
+    if (fs.existsSync(path.join(ROOT_DIR, '.git'))) {
+      try {
+        const { stdout } = await execFileAsync('git', ['-C', ROOT_DIR, 'rev-parse', '--short', 'HEAD'], {
+          timeout: 3000,
+        });
+        if (stdout.trim()) return stdout.trim().slice(0, 12);
+      } catch {
+        // ignore
+      }
+    }
+    return MOCK_MODE ? 'mock-dev' : null;
+  };
+
+  const readUpdateState = async (checkRemote = false) => {
+    const currentCommit = await readLocalCommit();
+    let remoteCommit: string | null = null;
+    if (checkRemote) {
+      if (MOCK_MODE) {
+        remoteCommit = 'latest';
+      } else {
+        try {
+          const { stdout } = await execFileAsync('git', ['ls-remote', GITHUB_REPO_URL, 'HEAD'], { timeout: 6000 });
+          const sha = stdout.trim().split(/\s+/)[0];
+          if (sha) remoteCommit = sha.slice(0, 7);
+        } catch {
+          remoteCommit = null;
+        }
+      }
+    }
+
+    if (MOCK_MODE) {
+      return {
+        status: mockUpdateState.status,
+        step: mockUpdateState.step,
+        message: mockUpdateState.message,
+        currentCommit: mockUpdateState.commit || currentCommit,
+        remoteCommit,
+        updateAvailable: false,
+        repoUrl: GITHUB_REPO_URL,
+        updatedAt: mockUpdateState.updatedAt,
+        mockMode: true,
+      };
+    }
+
+    let stored: Record<string, unknown> = {};
+    if (fs.existsSync(UPDATE_STATE_FILE)) {
+      try {
+        stored = JSON.parse(fs.readFileSync(UPDATE_STATE_FILE, 'utf-8'));
+      } catch {
+        stored = {};
+      }
+    }
+    const updateAvailable = Boolean(
+      remoteCommit && currentCommit && !remoteCommit.startsWith(currentCommit) && !currentCommit.startsWith(remoteCommit),
+    );
+    return {
+      status: (stored.status as string) || 'idle',
+      step: (stored.step as string) || 'idle',
+      message: (stored.message as string) || '',
+      currentCommit: currentCommit || (stored.commit as string | null) || null,
+      remoteCommit,
+      updateAvailable,
+      repoUrl: GITHUB_REPO_URL,
+      updatedAt: (stored.updatedAt as string | null) || null,
+      mockMode: false,
+    };
+  };
+
+  app.get('/api/system/update', async (req: Request, res: Response) => {
+    const check = String(req.query.check || '') === '1' || String(req.query.check || '').toLowerCase() === 'true';
+    res.json(await readUpdateState(check));
+  });
+
+  app.post('/api/system/update', async (_req: Request, res: Response) => {
+    if (MOCK_MODE) {
+      if (mockUpdateState.status === 'updating') {
+        res.status(409).json({ detail: 'GitHub update is already in progress.' });
+        return;
+      }
+      mockUpdateState.status = 'updating';
+      mockUpdateState.step = 'cloning';
+      mockUpdateState.message = 'Fetching latest code from github.com/shawpbx/MultiStar-Console (Simulated)...';
+      mockUpdateState.updatedAt = new Date().toISOString();
+
+      setTimeout(() => {
+        mockUpdateState.step = 'building';
+        mockUpdateState.message = 'Building MultiStarConsole web UI (Simulated)...';
+        mockUpdateState.updatedAt = new Date().toISOString();
+      }, 950);
+
+      setTimeout(() => {
+        mockUpdateState.status = 'completed';
+        mockUpdateState.step = 'done';
+        mockUpdateState.commit = 'main-ok';
+        mockUpdateState.message = 'Simulated GitHub update complete (Mock Mode).';
+        mockUpdateState.updatedAt = new Date().toISOString();
+      }, 2100);
+
+      res.json({ ok: true, state: await readUpdateState(false) });
+      return;
+    }
+
+    const current = await readUpdateState(false);
+    if (current.status === 'updating') {
+      res.status(409).json({ detail: 'A GitHub update is already in progress.' });
+      return;
+    }
+    if (!fs.existsSync(UPDATER_BIN)) {
+      res.status(500).json({
+        detail:
+          'GitHub updater helper (/usr/local/sbin/multistarconsole-update) is not installed yet. Pull the repo and run sudo ./install.sh once to enable one-click updates.',
+      });
+      return;
+    }
+
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    const bin = isRoot ? UPDATER_BIN : 'sudo';
+    const args = isRoot ? [] : ['-n', UPDATER_BIN];
+    if (!isRoot) {
+      try {
+        await execFileAsync('sudo', ['-n', '-l', UPDATER_BIN], { timeout: 5000 });
+      } catch {
+        res.status(500).json({
+          detail:
+            'sudoers policy for /usr/local/sbin/multistarconsole-update is not installed yet. Re-run sudo ./install.sh once to enable one-click GitHub updates.',
+        });
+        return;
+      }
+    }
+
+    const child = spawn(bin, args, { detached: true, stdio: 'ignore' });
+    child.unref();
+    res.json({ ok: true, state: await readUpdateState(false) });
   });
 
   // 7. Cross-Mode Configuration & Service Control

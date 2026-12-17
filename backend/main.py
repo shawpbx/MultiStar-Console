@@ -85,6 +85,7 @@ if MMDVM_SERVICE not in ALLOWED_SYSTEMD_UNITS:
 
 INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("install.sh", "bash", "install.sh"),
+    ("scripts/update-from-github.sh", "bash", "scripts/update-from-github.sh"),
     ("systemd/multistarconsole-web.service", "ini", "systemd/multistarconsole-web.service"),
     ("systemd/multistarconsole-oled.service", "ini", "systemd/multistarconsole-oled.service"),
     ("systemd/mmdvmhost.service", "ini", "systemd/mmdvmhost.service"),
@@ -1109,6 +1110,212 @@ async def api_probe_modem(payload: Optional[ModemProbeRequest] = None):
 @app.post("/api/service/{action}")
 async def api_service_control(action: Literal["start", "stop", "restart"]):
     return run_service_action(action)
+
+
+# ---------------------------------------------------------------------------
+# GitHub Self-Update (https://github.com/shawpbx/MultiStar-Console)
+# ---------------------------------------------------------------------------
+GITHUB_REPO_URL = "https://github.com/shawpbx/MultiStar-Console.git"
+UPDATER_BIN = Path("/usr/local/sbin/multistarconsole-update")
+UPDATE_STATE_FILE = MMDVM_LOG_DIR / "multistarconsole-update.json"
+_mock_update_state: dict = {
+    "status": "idle",
+    "step": "idle",
+    "message": "",
+    "commit": None,
+    "updatedAt": None,
+}
+
+
+def _read_local_git_commit() -> Optional[str]:
+    commit_file = ROOT_DIR / ".git-commit"
+    if commit_file.is_file():
+        try:
+            val = commit_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if val:
+                return val[:12]
+        except OSError:
+            pass
+    if (ROOT_DIR / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(ROOT_DIR), "rev-parse", "--short", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()[:12]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _fetch_remote_git_commit() -> Optional[str]:
+    if MOCK_MODE:
+        return "latest"
+    try:
+        proc = subprocess.run(
+            ["git", "ls-remote", GITHUB_REPO_URL, "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            sha = proc.stdout.strip().split()[0]
+            return sha[:7] if sha else None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _read_update_state(check_remote: bool = False) -> dict:
+    current_commit = _read_local_git_commit() or ("mock-dev" if MOCK_MODE else None)
+    remote_commit = _fetch_remote_git_commit() if check_remote else None
+
+    if MOCK_MODE:
+        st = _mock_update_state
+        return {
+            "status": st["status"],
+            "step": st["step"],
+            "message": st["message"],
+            "currentCommit": st["commit"] or current_commit,
+            "remoteCommit": remote_commit,
+            "updateAvailable": False,
+            "repoUrl": GITHUB_REPO_URL,
+            "updatedAt": st["updatedAt"],
+            "mockMode": True,
+        }
+
+    stored: dict = {"status": "idle", "step": "idle", "message": "", "commit": None, "updatedAt": None}
+    if UPDATE_STATE_FILE.is_file():
+        try:
+            loaded = json.loads(UPDATE_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                stored.update(loaded)
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    update_available = bool(
+        remote_commit and current_commit and not remote_commit.startswith(current_commit) and not current_commit.startswith(remote_commit)
+    )
+    return {
+        "status": stored.get("status", "idle"),
+        "step": stored.get("step", "idle"),
+        "message": stored.get("message", ""),
+        "currentCommit": current_commit or stored.get("commit"),
+        "remoteCommit": remote_commit,
+        "updateAvailable": update_available,
+        "repoUrl": GITHUB_REPO_URL,
+        "updatedAt": stored.get("updatedAt"),
+        "mockMode": False,
+    }
+
+
+@app.get("/api/system/update")
+async def api_get_system_update(check: bool = False):
+    return await asyncio.to_thread(_read_update_state, check)
+
+
+@app.post("/api/system/update")
+async def api_trigger_system_update():
+    if MOCK_MODE:
+        if _mock_update_state["status"] == "updating":
+            raise HTTPException(status_code=409, detail="GitHub update is already in progress.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        _mock_update_state.update(
+            {
+                "status": "updating",
+                "step": "cloning",
+                "message": "Fetching latest code from github.com/shawpbx/MultiStar-Console (Simulated)...",
+                "updatedAt": now_iso,
+            }
+        )
+
+        async def _finish_mock_update() -> None:
+            await asyncio.sleep(1.0)
+            _mock_update_state.update(
+                {
+                    "status": "updating",
+                    "step": "building",
+                    "message": "Building MultiStarConsole web UI (Simulated)...",
+                    "updatedAt": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            await asyncio.sleep(1.1)
+            _mock_update_state.update(
+                {
+                    "status": "completed",
+                    "step": "done",
+                    "message": "Simulated GitHub update complete (Mock Mode).",
+                    "commit": "main-ok",
+                    "updatedAt": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+
+        asyncio.create_task(_finish_mock_update())
+        return {"ok": True, "state": _read_update_state(False)}
+
+    current = _read_update_state(False)
+    if current["status"] == "updating":
+        raise HTTPException(status_code=409, detail="A GitHub update is already in progress.")
+
+    if not UPDATER_BIN.is_file():
+        raise HTTPException(
+            status_code=500,
+            detail="GitHub updater helper (/usr/local/sbin/multistarconsole-update) is not installed yet. Pull the repo and run sudo ./install.sh once to enable one-click updates.",
+        )
+
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if not is_root:
+        sudo_bin = shutil.which("sudo")
+        if not sudo_bin:
+            raise HTTPException(status_code=500, detail="sudo not found on host.")
+        check_proc = subprocess.run(
+            [sudo_bin, "-n", "-l", str(UPDATER_BIN)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if check_proc.returncode != 0:
+            raise HTTPException(
+                status_code=500,
+                detail="sudoers policy for /usr/local/sbin/multistarconsole-update is not installed yet. Re-run sudo ./install.sh once to enable one-click GitHub updates.",
+            )
+        cmd = [sudo_bin, "-n", str(UPDATER_BIN)]
+    else:
+        cmd = [str(UPDATER_BIN)]
+
+    # Seed state file before spawning detached updater so polling sees 'updating' immediately
+    try:
+        MMDVM_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        UPDATE_STATE_FILE.write_text(
+            json.dumps(
+                {
+                    "status": "updating",
+                    "step": "starting",
+                    "message": "Starting GitHub update from github.com/shawpbx/MultiStar-Console...",
+                    "commit": current.get("currentCommit"),
+                    "updatedAt": datetime.now(timezone.utc).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return {"ok": True, "state": _read_update_state(False)}
 
 
 # ---------------------------------------------------------------------------

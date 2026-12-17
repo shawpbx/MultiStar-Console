@@ -51,6 +51,18 @@ export interface ServiceStatus {
   activeTransmission: HeardEntry | null;
 }
 
+export interface SystemUpdateStatus {
+  status: 'idle' | 'updating' | 'completed' | 'error';
+  step: string;
+  message: string;
+  currentCommit: string | null;
+  remoteCommit: string | null;
+  updateAvailable: boolean;
+  repoUrl: string;
+  updatedAt: string | null;
+  mockMode: boolean;
+}
+
 export interface ModeToggles {
   dmr: boolean;
   ysf: boolean;
