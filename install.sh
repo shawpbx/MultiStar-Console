@@ -198,7 +198,7 @@ fi
 # Ensure serial modems (/dev/ttyAMA*, /dev/ttyACM*, /dev/ttyUSB*) and I2C OLED (/dev/i2c-*)
 # always have consistent group permissions for least-privilege systemd services.
 cat > /etc/udev/rules.d/99-multistarconsole-hardware.rules <<'EOF'
-KERNEL=="ttyAMA[0-9]*|ttyACM[0-9]*|ttyUSB[0-9]*|ttyS[0-9]*", GROUP="dialout", MODE="0660"
+KERNEL=="ttyAMA[0-9]*|ttyACM[0-9]*|ttyUSB[0-9]*|ttyS[0-9]*", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"
 KERNEL=="i2c-[0-9]*", GROUP="i2c", MODE="0660"
 EOF
 chmod 0644 /etc/udev/rules.d/99-multistarconsole-hardware.rules
@@ -254,30 +254,31 @@ configure_raspberry_pi_gpio_uart() {
   # Stock Raspberry Pi OS 12/13 config.txt ends with [cm4]/[cm5] sections; without [all],
   # appended UART/I2C directives are silently ignored on Raspberry Pi 4 and Pi 5!
   local desired_block=""
+  local is_pi5="0"
   if [[ "${pi_model}" == *"Raspberry Pi 5"* ]]; then
-    # Remove uart0_console if present so Linux does not hold /dev/ttyAMA0
-    if grep -Eq '^[[:space:]]*dtparam=uart0_console([[:space:]]|$)' "${cfg}"; then
-      sed -i -E 's/^[[:space:]]*(dtparam=uart0_console.*)$/# \1 # disabled by MultiStarConsole/' "${cfg}"
-      NEEDS_REBOOT=1
-    fi
-    # On Raspberry Pi 5 (RP1), dtoverlay=uart0-pi5 routes GPIO 14/15 to /dev/ttyAMA0
-    desired_block=$'# --- MultiStarConsole Hardware Config ---\n[all]\ndtparam=uart0=on\ndtoverlay=uart0-pi5\ndtparam=i2c_arm=on\n# --- End MultiStarConsole Hardware Config ---'
+    is_pi5="1"
+    # On Raspberry Pi 5 (RP1), dtoverlay=uart0-pi5 alone cleanly routes GPIO 14/15 to /dev/ttyAMA0.
+    # Avoid pairing dtparam=uart0=on with dtoverlay=uart0-pi5 or leaving dtparam=uart0_console active.
+    desired_block=$'# --- MultiStarConsole Hardware Config ---\n[all]\ndtoverlay=uart0-pi5\ndtparam=i2c_arm=on\n# --- End MultiStarConsole Hardware Config ---'
   else
     # Raspberry Pi 4 and earlier: route hardware PL011 (/dev/ttyAMA0) to GPIO 14/15
+    # and prevent hciuart/Bluetooth from seizing /dev/ttyAMA0.
     systemctl disable --now hciuart.service 2>/dev/null || true
+    systemctl mask hciuart.service 2>/dev/null || true
     desired_block=$'# --- MultiStarConsole Hardware Config ---\n[all]\nenable_uart=1\ndtoverlay=disable-bt\ndtparam=i2c_arm=on\n# --- End MultiStarConsole Hardware Config ---'
   fi
 
   local before_hash after_hash
   before_hash="$(sha256sum "${cfg}" | awk '{print $1}')"
 
-  # Clean up any previous MultiStarConsole or legacy DockStar block
-  python3 - "${cfg}" "${desired_block}" <<'PYEOF'
+  # Clean up previous managed blocks and comment out conflicting UART/Bluetooth directives
+  python3 - "${cfg}" "${desired_block}" "${is_pi5}" <<'PYEOF'
 import re, sys
 from pathlib import Path
 
 cfg_path = Path(sys.argv[1])
 block = sys.argv[2]
+is_pi5 = sys.argv[3] == "1"
 text = cfg_path.read_text(encoding="utf-8", errors="replace")
 
 # Remove previous managed block if present
@@ -296,6 +297,19 @@ legacy_patterns = [
 ]
 for pat in legacy_patterns:
     text = re.sub(pat, "\n", text)
+
+# Comment out conflicting UART / Bluetooth directives elsewhere in config.txt
+if is_pi5:
+    conflict_re = re.compile(
+        r"^(\s*)(dtparam=uart0_console\b.*|dtparam=uart0=(?:on|off)\b.*|enable_uart=0\b.*)$",
+        re.MULTILINE,
+    )
+else:
+    conflict_re = re.compile(
+        r"^(\s*)(dtoverlay=(?:pi3-)?miniuart-bt\b.*|enable_uart=0\b.*|dtparam=uart0=off\b.*)$",
+        re.MULTILINE,
+    )
+text = conflict_re.sub(r"\1# \2 # disabled by MultiStarConsole", text)
 
 text = text.rstrip() + "\n\n" + block + "\n"
 cfg_path.write_text(text, encoding="utf-8")

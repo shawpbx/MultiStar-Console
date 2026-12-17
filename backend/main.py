@@ -99,6 +99,7 @@ INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("config/CrossMode.ini", "ini", "config/CrossMode.ini"),
     ("backend/main.py", "python", "backend/main.py"),
     ("backend/oled_daemon.py", "python", "backend/oled_daemon.py"),
+    ("backend/modem_probe.py", "python", "backend/modem_probe.py"),
     ("backend/mmdvm_parser.py", "python", "backend/mmdvm_parser.py"),
     ("CREDITS.md", "markdown", "CREDITS.md"),
 ]
@@ -1045,6 +1046,38 @@ def scan_usb_serial_devices() -> dict:
 @app.get("/api/modem/devices")
 async def api_list_modem_devices():
     return scan_usb_serial_devices()
+
+
+class ModemProbeRequest(BaseModel):
+    preferredPort: Optional[str] = Field(default=None, max_length=64)
+    preferredBaud: Optional[int] = Field(default=None, ge=9600, le=921600)
+
+
+@app.post("/api/modem/probe")
+async def api_probe_modem(payload: Optional[ModemProbeRequest] = None):
+    from backend.modem_probe import probe_modems
+
+    cfg = read_config_dict()
+    modem_cfg = cfg.get("modem", {})
+    preferred_port = (payload.preferredPort if payload and payload.preferredPort else None) or modem_cfg.get("uartPort")
+    preferred_baud = (payload.preferredBaud if payload and payload.preferredBaud else None) or modem_cfg.get("uartSpeed")
+
+    def _systemctl_runner(action: str, unit: str) -> tuple[int, str]:
+        try:
+            out = _run_systemctl_control(action, unit)  # type: ignore[arg-type]
+            return (0, out)
+        except Exception as exc:
+            return (1, str(exc))
+
+    return await asyncio.to_thread(
+        probe_modems,
+        preferred_port=preferred_port,
+        preferred_baud=preferred_baud,
+        mmdvm_service=MMDVM_SERVICE,
+        pause_mmdvm=not MOCK_MODE,
+        systemctl_runner=_systemctl_runner,
+        mock_mode=MOCK_MODE,
+    )
 
 
 @app.post("/api/service/{action}")

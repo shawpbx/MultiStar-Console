@@ -99,6 +99,7 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
   'config/CrossMode.ini': { label: 'config/CrossMode.ini', language: 'ini', relPath: 'config/CrossMode.ini' },
   'backend/main.py': { label: 'backend/main.py', language: 'python', relPath: 'backend/main.py' },
   'backend/oled_daemon.py': { label: 'backend/oled_daemon.py', language: 'python', relPath: 'backend/oled_daemon.py' },
+  'backend/modem_probe.py': { label: 'backend/modem_probe.py', language: 'python', relPath: 'backend/modem_probe.py' },
   'backend/mmdvm_parser.py': { label: 'backend/mmdvm_parser.py', language: 'python', relPath: 'backend/mmdvm_parser.py' },
   'CREDITS.md': { label: 'CREDITS.md', language: 'markdown', relPath: 'CREDITS.md' },
 };
@@ -2151,6 +2152,78 @@ async function startServer() {
       usbBusMounted: fs.existsSync('/dev/bus/usb'),
       mockMode: MOCK_MODE,
     });
+  });
+
+  app.post('/api/modem/probe', async (req: Request, res: Response) => {
+    const cfg = readConfigFromDisk();
+    const rawPort = typeof req.body?.preferredPort === 'string' ? req.body.preferredPort.trim() : '';
+    const rawBaud = Number.parseInt(String(req.body?.preferredBaud ?? ''), 10);
+    const preferredPort = rawPort || cfg.modem.uartPort || '/dev/ttyAMA0';
+    const preferredBaud = Number.isFinite(rawBaud) && rawBaud >= 9600 ? rawBaud : cfg.modem.uartSpeed || 115200;
+
+    if (MOCK_MODE) {
+      res.json({
+        ok: true,
+        simulated: true,
+        detected: {
+          port: preferredPort,
+          baudRate: preferredBaud,
+          protocolVersion: 1,
+          firmware: 'MMDVM_HS_Hat-v1.6.1 20230516 14.7456MHz ADF7021 FW by CA6JAU (Simulated)',
+        },
+        ports: [
+          {
+            port: preferredPort,
+            opened: true,
+            responded: true,
+            baudRate: preferredBaud,
+            protocolVersion: 1,
+            firmware: 'MMDVM_HS_Hat-v1.6.1 20230516 14.7456MHz ADF7021 FW by CA6JAU (Simulated)',
+            rawBytesHex: 'e0 38 00 01 4d 4d 44 56 4d 5f 48 53',
+            error: null,
+          },
+        ],
+        diagnostics: {
+          piModel: 'Raspberry Pi 5 Model B Rev 1.0 (Simulated)',
+          serial0Target: '/dev/ttyAMA0',
+          gpioPins: {
+            tool: 'pinctrl',
+            lines: [
+              '14: a4    -- | hi // GPIO14 = TXD0',
+              '15: a4    pu | hi // GPIO15 = RXD0',
+            ],
+            uartMuxOk: true,
+          },
+          conflictingServices: [],
+          configUart: {
+            path: '/boot/firmware/config.txt',
+            lines: ['[all]', 'dtoverlay=uart0-pi5', 'dtparam=i2c_arm=on'],
+          },
+          mmdvmWasPaused: false,
+        },
+        hints: [`Modem communication verified on ${preferredPort} at ${preferredBaud} baud (Simulated Mock Mode).`],
+      });
+      return;
+    }
+
+    try {
+      const { stdout } = await execFileAsync('python3', ['-m', 'backend.modem_probe', '--json'], {
+        cwd: ROOT_DIR,
+        timeout: 12000,
+      });
+      res.json(JSON.parse(stdout));
+    } catch (err) {
+      const e = err as { stdout?: string; message?: string };
+      if (e.stdout) {
+        try {
+          res.json(JSON.parse(e.stdout));
+          return;
+        } catch {
+          // fall through
+        }
+      }
+      res.status(500).json({ detail: e.message || 'Modem firmware probe failed.' });
+    }
   });
 
   // 6. Process Control via systemd / systemctl (start / stop / restart)

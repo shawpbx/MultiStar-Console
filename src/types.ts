@@ -96,6 +96,47 @@ export interface I2cBusDevice {
   simulated?: boolean;
 }
 
+export interface ModemProbeDetected {
+  port: string;
+  baudRate: number;
+  protocolVersion: number;
+  firmware: string;
+}
+
+export interface ModemProbePortResult {
+  port: string;
+  opened: boolean;
+  responded: boolean;
+  baudRate: number | null;
+  protocolVersion: number | null;
+  firmware: string | null;
+  rawBytesHex: string | null;
+  error: string | null;
+}
+
+export interface ModemProbeReport {
+  ok: boolean;
+  simulated?: boolean;
+  detected: ModemProbeDetected | null;
+  ports: ModemProbePortResult[];
+  diagnostics: {
+    piModel: string | null;
+    serial0Target: string | null;
+    gpioPins: {
+      tool: string | null;
+      lines: string[];
+      uartMuxOk: boolean | null;
+    };
+    conflictingServices: string[];
+    configUart: {
+      path: string | null;
+      lines: string[];
+    };
+    mmdvmWasPaused: boolean;
+  };
+  hints: string[];
+}
+
 export interface OledConfig {
   type: number;
   brightness: number;

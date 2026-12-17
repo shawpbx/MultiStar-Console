@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Code2, Eye, EyeOff, Monitor, RefreshCw, RotateCw, Save, Usb } from 'lucide-react';
+import { Code2, Cpu, Eye, EyeOff, Monitor, RefreshCw, RotateCw, Save, Usb } from 'lucide-react';
 import type {
   DmrNetworkConfig,
   I2cBusDevice,
@@ -7,6 +7,7 @@ import type {
   MmdvmConfigSavePayload,
   ModeToggles,
   ModemConfig,
+  ModemProbeReport,
   OledConfig,
   UsbSerialDevice,
 } from '../types';
@@ -359,6 +360,9 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
   const [usbBusMounted, setUsbBusMounted] = useState(false);
   const [scanningUsb, setScanningUsb] = useState(false);
   const [usbScanError, setUsbScanError] = useState<string | null>(null);
+  const [probingModem, setProbingModem] = useState(false);
+  const [probeError, setProbeError] = useState<string | null>(null);
+  const [probeReport, setProbeReport] = useState<ModemProbeReport | null>(null);
 
   const scanUsbDevices = useCallback(async () => {
     setScanningUsb(true);
@@ -376,6 +380,31 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
       setUsbScanError('Unable to scan USB / GPIO serial ports.');
     } finally {
       setScanningUsb(false);
+    }
+  }, []);
+
+  const probeModemFirmware = useCallback(async (preferredPort?: string, preferredBaud?: number) => {
+    setProbingModem(true);
+    setProbeError(null);
+    try {
+      const res = await fetch('/api/modem/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preferredPort: preferredPort || undefined,
+          preferredBaud: preferredBaud || undefined,
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.detail || `HTTP ${res.status}`);
+      }
+      const report: ModemProbeReport = await res.json();
+      setProbeReport(report);
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : 'Unable to probe modem firmware.');
+    } finally {
+      setProbingModem(false);
     }
   }, []);
 
@@ -941,15 +970,26 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                   {usbBusMounted ? '/dev/bus/usb + UART scan' : 'host /dev scan'}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => void scanUsbDevices()}
-                disabled={scanningUsb}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-[#243247] bg-[#111722] text-slate-200 hover:bg-[#192232] disabled:opacity-50 transition-colors whitespace-nowrap"
-              >
-                <RefreshCw className={`h-3 w-3 text-cyan-400 ${scanningUsb ? 'animate-spin' : ''}`} />
-                <span>{scanningUsb ? 'Scanning...' : 'Scan Ports'}</span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void probeModemFirmware(form.modem.uartPort, form.modem.uartSpeed)}
+                  disabled={probingModem}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Cpu className={`h-3 w-3 text-cyan-400 ${probingModem ? 'animate-pulse' : ''}`} />
+                  <span>{probingModem ? 'Probing UART...' : 'Probe Firmware'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void scanUsbDevices()}
+                  disabled={scanningUsb}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-[#243247] bg-[#111722] text-slate-200 hover:bg-[#192232] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className={`h-3 w-3 text-cyan-400 ${scanningUsb ? 'animate-spin' : ''}`} />
+                  <span>{scanningUsb ? 'Scanning...' : 'Scan Ports'}</span>
+                </button>
+              </div>
             </div>
 
             {usbScanError ? (
@@ -1023,6 +1063,116 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {(probeError || probeReport) && (
+              <div className="border-t border-[#1F2A3C] bg-[#080C12] px-4 py-3 space-y-2.5">
+                {probeError ? (
+                  <p className="text-xs text-rose-300">{probeError}</p>
+                ) : probeReport ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                          <span
+                            className={`text-xs font-semibold ${
+                              probeReport.ok ? 'text-emerald-400' : 'text-amber-400'
+                            }`}
+                          >
+                            {probeReport.ok
+                              ? 'MMDVM Firmware Detected'
+                              : 'No MMDVM Firmware Reply (GET_VERSION Timeout)'}
+                          </span>
+                          {probeReport.diagnostics.piModel && (
+                            <span className="text-xs text-slate-400 font-mono">
+                              {probeReport.diagnostics.piModel}
+                            </span>
+                          )}
+                        </div>
+                        {probeReport.detected && (
+                          <div className="text-xs font-mono text-slate-200 break-all">
+                            {probeReport.detected.port} @ {probeReport.detected.baudRate} baud · Proto v
+                            {probeReport.detected.protocolVersion} · {probeReport.detected.firmware}
+                          </div>
+                        )}
+                      </div>
+
+                      {probeReport.detected &&
+                        (form.modem.uartPort !== probeReport.detected.port ||
+                          form.modem.uartSpeed !== probeReport.detected.baudRate) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!probeReport.detected) return;
+                              const det = probeReport.detected;
+                              setForm((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      modem: {
+                                        ...prev.modem,
+                                        uartPort: det.port,
+                                        uartSpeed: det.baudRate,
+                                      },
+                                    }
+                                  : prev,
+                              );
+                            }}
+                            className="px-2.5 py-1 text-xs font-medium rounded border border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Apply {probeReport.detected.port} @ {probeReport.detected.baudRate}
+                          </button>
+                        )}
+                    </div>
+
+                    {probeReport.ports.length > 0 && !probeReport.ok && (
+                      <div className="space-y-1 text-xs font-mono">
+                        {probeReport.ports.map((p) => (
+                          <div key={p.port} className="text-slate-400">
+                            <span className="text-slate-200">{p.port}</span>:{' '}
+                            <span className={p.opened ? 'text-amber-300' : 'text-rose-400'}>
+                              {p.opened ? 'opened, no reply' : 'cannot open'}
+                            </span>{' '}
+                            — {p.error}
+                            {p.rawBytesHex ? ` (rx: ${p.rawBytesHex})` : ''}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {probeReport.diagnostics.gpioPins.lines.length > 0 && (
+                      <div className="text-xs font-mono text-slate-400 space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="text-slate-300">
+                            GPIO 14/15 ({probeReport.diagnostics.gpioPins.tool}):
+                          </span>
+                          {probeReport.diagnostics.gpioPins.uartMuxOk === true && (
+                            <span className="text-emerald-400">UART TXD/RXD Active</span>
+                          )}
+                          {probeReport.diagnostics.gpioPins.uartMuxOk === false && (
+                            <span className="text-rose-400">NOT muxed to UART</span>
+                          )}
+                        </div>
+                        {probeReport.diagnostics.gpioPins.lines.map((line, i) => (
+                          <div key={i} className="text-slate-500 pl-2">
+                            {line}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {probeReport.hints.length > 0 && (
+                      <div className="space-y-1">
+                        {probeReport.hints.map((hint, idx) => (
+                          <p key={idx} className="text-xs text-slate-300 leading-relaxed">
+                            • {hint}
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : null}
               </div>
             )}
           </div>
