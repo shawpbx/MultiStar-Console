@@ -133,8 +133,8 @@ def _parse_ysf_txt_to_reflectors(txt: str) -> list[dict[str, Any]]:
             user_count = 0
 
         is_ipv6 = ":" in host and "." not in host
-        country = ""
-        use_xx_prefix = False
+        country = "XX"
+        use_xx_prefix = True
         short_name = name or designator
         prefix_match = re.match(r"^([A-Za-z]{2})-(.+)$", short_name)
         if prefix_match:
@@ -142,10 +142,12 @@ def _parse_ysf_txt_to_reflectors(txt: str) -> list[dict[str, Any]]:
             rest = prefix_match.group(2).strip()
             if rest:
                 if prefix == "XX":
+                    country = "XX"
                     use_xx_prefix = True
                     short_name = rest
                 else:
                     country = prefix
+                    use_xx_prefix = False
                     short_name = rest
         reflectors.append(
             {
@@ -153,18 +155,30 @@ def _parse_ysf_txt_to_reflectors(txt: str) -> list[dict[str, Any]]:
                 "name": short_name,
                 "description": description or name or designator,
                 "country": country,
-                "ipv4": "" if is_ipv6 else host,
-                "ipv6": host if is_ipv6 else "",
+                "ipv4": None if is_ipv6 else host,
+                "ipv6": host if is_ipv6 else None,
                 "port": port,
                 "use_xx_prefix": use_xx_prefix,
-                "user_count": max(0, user_count),
+                "user_count": str(max(0, user_count)),
             }
         )
     return reflectors
 
 
 def _normalize_ysf_json(raw_json_text: str) -> Optional[list[dict[str, Any]]]:
-    """Normalize DVRef / RefCheck YSFHosts.json into standard g4klx {'reflectors': [...]} list."""
+    """Normalize DVRef / RefCheck YSFHosts.json into the exact g4klx YSFReflectors.cpp JSON schema.
+
+    YSFReflectors.cpp (nlohmann::json) strictly requires:
+      - designator:    string
+      - country:       string
+      - name:          string
+      - use_xx_prefix: bool
+      - user_count:    string  (NOT integer!)
+      - description:   string or null
+      - port:          unsigned int (1..65535)
+      - ipv4:          string or null (NOT empty string!)
+      - ipv6:          string or null (NOT empty string!)
+    """
     try:
         parsed = json.loads(raw_json_text)
     except json.JSONDecodeError:
@@ -183,23 +197,58 @@ def _normalize_ysf_json(raw_json_text: str) -> Optional[list[dict[str, Any]]]:
         if not isinstance(entry, dict):
             continue
         designator = str(entry.get("designator") or entry.get("id") or "").strip()
-        name = str(entry.get("name") or designator).strip()
-        description = str(entry.get("description") or name).strip()
-        ipv4 = str(entry.get("ipv4") or entry.get("ip") or entry.get("dns") or "").strip()
-        ipv6 = str(entry.get("ipv6") or "").strip()
-        country = str(entry.get("country") or "").strip()
+        raw_name = str(entry.get("name") or designator).strip()
+        raw_desc = entry.get("description")
+        description: Optional[str] = None if raw_desc is None else str(raw_desc).strip()
+
+        raw_ipv4 = entry.get("ipv4") or entry.get("ip") or entry.get("dns")
+        ipv4_str = str(raw_ipv4).strip() if raw_ipv4 is not None else ""
+        ipv4: Optional[str] = ipv4_str if ipv4_str else None
+
+        raw_ipv6 = entry.get("ipv6")
+        ipv6_str = str(raw_ipv6).strip() if raw_ipv6 is not None else ""
+        ipv6: Optional[str] = ipv6_str if ipv6_str else None
+
+        raw_country = entry.get("country")
+        country = str(raw_country).strip().upper() if raw_country is not None else ""
+        use_xx = bool(entry.get("use_xx_prefix", False))
+
+        # Keep country/name aligned with YSFReflectors.cpp: fullName = useXX ? "XX-"+name : country+"-"+name
+        name = raw_name
+        if not country:
+            prefix_match = re.match(r"^([A-Za-z]{2})-(.+)$", name)
+            if prefix_match and prefix_match.group(2).strip():
+                pfx = prefix_match.group(1).upper()
+                name = prefix_match.group(2).strip()
+                if pfx == "XX":
+                    country = "XX"
+                    use_xx = True
+                else:
+                    country = pfx
+            else:
+                country = "XX"
+                use_xx = True
+        elif use_xx and name.upper().startswith("XX-"):
+            name = name[3:].strip() or name
+        elif not use_xx and name.upper().startswith(f"{country}-"):
+            name = name[len(country) + 1 :].strip() or name
+
         try:
             port = int(entry.get("port", 42000))
         except (TypeError, ValueError):
             continue
-        if not designator or (not ipv4 and not ipv6) or port < 1 or port > 65535:
+        if not designator or (ipv4 is None and ipv6 is None) or port < 1 or port > 65535:
             continue
-        try:
-            user_count = int(entry.get("user_count", entry.get("count", 0)) or 0)
-        except (TypeError, ValueError):
-            user_count = 0
 
-        dns = str(entry.get("dns") or "").strip()
+        raw_count = entry.get("user_count", entry.get("count", "0"))
+        if raw_count is None:
+            user_count_str = "0"
+        elif isinstance(raw_count, (int, float)):
+            user_count_str = str(max(0, int(raw_count)))
+        else:
+            cleaned_cnt = str(raw_count).strip()
+            user_count_str = cleaned_cnt if cleaned_cnt else "0"
+
         item_obj: dict[str, Any] = {
             "designator": designator,
             "name": name,
@@ -208,9 +257,10 @@ def _normalize_ysf_json(raw_json_text: str) -> Optional[list[dict[str, Any]]]:
             "ipv4": ipv4,
             "ipv6": ipv6,
             "port": port,
-            "use_xx_prefix": bool(entry.get("use_xx_prefix", False)),
-            "user_count": max(0, user_count),
+            "use_xx_prefix": use_xx,
+            "user_count": user_count_str,
         }
+        dns = str(entry.get("dns") or "").strip()
         if dns:
             item_obj["dns"] = dns
         reflectors.append(item_obj)
