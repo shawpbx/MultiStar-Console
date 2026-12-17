@@ -103,7 +103,7 @@ function getSoftwareTagClass(sw: string): string {
   const upper = sw.toUpperCase();
   if (upper.includes('ASL')) return 'border-emerald-500/35 bg-emerald-950/35 text-emerald-300';
   if (upper.includes('MMDVM')) return 'border-cyan-500/35 bg-cyan-950/35 text-cyan-300';
-  if (upper.includes('DOCKSTAR')) return 'border-indigo-500/35 bg-indigo-950/35 text-indigo-300';
+  if (upper.includes('MULTISTAR')) return 'border-indigo-500/35 bg-indigo-950/35 text-indigo-300';
   if (upper.includes('DVSWITCH') || upper.includes('ANALOG')) {
     return 'border-amber-500/35 bg-amber-950/35 text-amber-300';
   }
@@ -365,13 +365,13 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
           nodeId: '20888',
           hostname: local.hostname,
           ipAddress: local.ipAddress,
-          software: ['DockStar', 'ASL3'],
+          software: ['MultiStar-Console', 'ASL3'],
           rxFreqMhz: 446.5,
           txFreqMhz: 446.5,
           toneOrCc: 'PL 123.0',
           activeModes: ['ASL3', 'FM'],
           ports: { [localPortEntry[0]]: localPortEntry[1] },
-          siteNote: `Test container binding port ${localPortEntry[1]} on ${local.ipAddress}`,
+          siteNote: `Test node binding port ${localPortEntry[1]} on ${local.ipAddress}`,
         },
         `Host Port ${localPortEntry[1]} Collision test`,
       );
@@ -791,7 +791,7 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
                 Discovered Network Peers ({snapshot.peers.length})
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Live LAN nodes &amp; DockStar containers heard via UDP multicast (stale at 30s, expired at 60s).
+                Live LAN radio nodes heard via UDP multicast (stale at 30s, expired at 60s).
               </p>
             </div>
 
@@ -813,7 +813,7 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
                 aria-label="Filter by software stack"
                 className="inline-flex items-center gap-0.5 p-0.5 bg-[#0B1018] border border-[#1F2A3C] rounded-md"
               >
-                {(['ALL', 'ASL3', 'MMDVMHost', 'DVSwitch', 'DockStar'] as const).map((sw) => (
+                {(['ALL', 'MultiStar-Console', 'ASL3', 'MMDVMHost', 'DVSwitch'] as const).map((sw) => (
                   <button
                     key={sw}
                     type="button"
@@ -853,7 +853,7 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
                 </p>
                 <p className="text-xs text-slate-400 max-w-md mx-auto">
                   {snapshot.peers.length === 0
-                    ? 'Start radio-beacon.service on another ASL3, MMDVMHost, DVSwitch, or DockStar host on this LAN, or inject a simulated peer to test collision alerts.'
+                    ? 'Run MultiStar-Console on another ASL3, MMDVMHost, or DVSwitch host on this LAN, or inject a simulated peer to test collision alerts.'
                     : 'Clear the search box or switch the software filter back to All.'}
                 </p>
               </div>
@@ -979,11 +979,6 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
                                 </span>
                               ))}
                             </div>
-                            {peer.containerName && (
-                              <div className="text-[11px] font-mono text-slate-500 mt-1">
-                                container: {peer.containerName}
-                              </div>
-                            )}
                           </td>
 
                           <td className="py-3 px-4 align-top whitespace-nowrap">

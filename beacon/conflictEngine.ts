@@ -39,8 +39,7 @@ function nodeRef(n: NodeBeacon) {
 }
 
 function nodeLabel(n: NodeBeacon): string {
-  const base = n.nodeId && n.nodeId !== n.hostname ? `${n.callsign} (${n.nodeId})` : `${n.callsign} (${n.hostname})`;
-  return n.containerName ? `${base} [${n.containerName}]` : base;
+  return n.nodeId && n.nodeId !== n.hostname ? `${n.callsign} (${n.nodeId})` : `${n.callsign} (${n.hostname})`;
 }
 
 function normalizeToneOrCc(val: string | null | undefined): string {

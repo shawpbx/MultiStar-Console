@@ -98,10 +98,10 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
     language: 'ini',
     relPath: 'systemd/radio-beacon.service',
   },
-  'Dockerfile.beacon': {
-    label: 'Dockerfile.beacon',
-    language: 'dockerfile',
-    relPath: 'Dockerfile.beacon',
+  'backend/lan_beacon.py': {
+    label: 'backend/lan_beacon.py',
+    language: 'python',
+    relPath: 'backend/lan_beacon.py',
   },
   'beacon/beaconDaemon.ts': {
     label: 'beacon/beaconDaemon.ts',

@@ -41,6 +41,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
+from backend.lan_beacon import PythonLanBeaconService
 from backend.mmdvm_parser import HeardEntry, parse_mmdvm_line
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -52,9 +53,7 @@ MMDVM_LOG_DIR = Path(os.getenv("MMDVM_LOG_DIR", "./logs")).resolve()
 MMDVM_STDOUT_LOG = Path(os.getenv("MMDVM_STDOUT_LOG", "/var/log/mmdvm/mmdvmhost-stdout.log"))
 _raw_service = os.getenv("MMDVM_SERVICE", "mmdvmhost.service").strip()
 MMDVM_SERVICE = _raw_service if _raw_service.endswith(".service") else f"{_raw_service}.service"
-STATIC_DIR = Path(
-    os.getenv("MULTISTARCONSOLE_STATIC_DIR") or os.getenv("DOCKSTAR_STATIC_DIR", "./dist")
-).resolve()
+STATIC_DIR = Path(os.getenv("MULTISTARCONSOLE_STATIC_DIR", "./dist")).resolve()
 
 # Strict validation regexes & allowlists
 CALLSIGN_RE = re.compile(r"^[A-Z0-9/-]{3,12}$")
@@ -93,7 +92,7 @@ INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("systemd/p25gateway.service", "ini", "systemd/p25gateway.service"),
     ("systemd/nxdngateway.service", "ini", "systemd/nxdngateway.service"),
     ("systemd/radio-beacon.service", "ini", "systemd/radio-beacon.service"),
-    ("Dockerfile.beacon", "dockerfile", "Dockerfile.beacon"),
+    ("backend/lan_beacon.py", "python", "backend/lan_beacon.py"),
     ("beacon/beaconDaemon.ts", "typescript", "beacon/beaconDaemon.ts"),
     ("beacon/configParser.ts", "typescript", "beacon/configParser.ts"),
     ("beacon/conflictEngine.ts", "typescript", "beacon/conflictEngine.ts"),
@@ -111,12 +110,23 @@ INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("CREDITS.md", "markdown", "CREDITS.md"),
 ]
 
+_raw_http_port = os.getenv("PORT", "8000").strip()
+_http_port = int(_raw_http_port) if _raw_http_port.isdigit() else 8000
+lan_beacon = PythonLanBeaconService(
+    mmdvm_ini_path=MMDVM_INI_PATH,
+    http_port=_http_port,
+    mock_mode=MOCK_MODE,
+)
+
+
 @asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
+    lan_beacon.start()
     task = asyncio.create_task(_agent_sync_background_loop())
     try:
         yield
     finally:
+        lan_beacon.stop()
         task.cancel()
         try:
             await task
@@ -2856,6 +2866,96 @@ async def api_fleet_push_pull(request: Request):
             for c in pending_to_pull
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# LAN Discovery Beacon (UDP Multicast 239.255.42.99:49888) & Conflict Engine
+# ---------------------------------------------------------------------------
+@app.get("/api/fleet/stream")
+async def api_lan_beacon_stream(request: Request):
+    """Server-Sent Events stream pushing real-time LAN Beacon snapshots."""
+    loop = asyncio.get_running_loop()
+    queue = lan_beacon.subscribe(loop)
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        try:
+            initial = json.dumps(lan_beacon.get_snapshot())
+            yield f"data: {initial}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    yield f"data: {payload}\n\n"
+                except asyncio.TimeoutError:
+                    yield f": heartbeat {int(time.time() * 1000)}\n\n"
+        finally:
+            lan_beacon.unsubscribe(loop, queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/fleet/nodes")
+async def api_lan_beacon_nodes():
+    return lan_beacon.get_snapshot()
+
+
+@app.get("/api/fleet/config")
+async def api_lan_beacon_get_config():
+    return {
+        "configPath": str(lan_beacon.config_path),
+        "overrideConfig": dict(lan_beacon.overrides),
+    }
+
+
+@app.put("/api/fleet/config")
+async def api_lan_beacon_put_config(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        snapshot = await asyncio.to_thread(lan_beacon.update_overrides, body)
+        return {"ok": True, "snapshot": snapshot}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to save beacon overrides: {exc}") from exc
+
+
+@app.post("/api/fleet/broadcast")
+async def api_lan_beacon_broadcast():
+    snapshot = await asyncio.to_thread(lan_beacon.broadcast_now)
+    return {"ok": True, "snapshot": snapshot}
+
+
+@app.post("/api/fleet/simulate", status_code=201)
+async def api_lan_beacon_add_sim(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        peer, snapshot = await asyncio.to_thread(lan_beacon.add_simulated_peer, body)
+        return {"ok": True, "peer": peer, "snapshot": snapshot}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/fleet/simulate/{instance_id}")
+async def api_lan_beacon_delete_sim_one(instance_id: str):
+    snapshot = await asyncio.to_thread(lan_beacon.remove_simulated_peer, instance_id)
+    return {"ok": True, "snapshot": snapshot}
+
+
+@app.delete("/api/fleet/simulate")
+async def api_lan_beacon_delete_sim_all():
+    snapshot = await asyncio.to_thread(lan_beacon.remove_simulated_peer, None)
+    return {"ok": True, "snapshot": snapshot}
 
 
 @app.get("/api/project-files")

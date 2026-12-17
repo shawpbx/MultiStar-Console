@@ -1,15 +1,13 @@
 [Unit]
-Description=Ham Radio Node Discovery Beacon & Local Fleet Status Page
+Description=Ham Radio Node Discovery Beacon & Local Fleet Status Page (MultiStar-Console)
 Documentation=https://github.com/shawpbx/MultiStar-Console
-After=network-online.target docker.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=multistarconsole
 Group=mmdvm
-# Add docker group if DockStar container inspection via /var/run/docker.sock is desired:
-# SupplementaryGroups=docker
 WorkingDirectory=/opt/multistarconsole
 Environment=NODE_ENV=production
 Environment=MOCK_MODE=false
@@ -22,7 +20,7 @@ ExecStart=/usr/bin/npx tsx /opt/multistarconsole/beacon/standaloneServer.ts
 Restart=on-failure
 RestartSec=5
 
-# Hardening (keeps read access to /etc/asterisk, /etc/mmdvmhost, /opt/Analog_Bridge, /var/run/docker.sock)
+# Hardening (keeps read access to /etc/asterisk, /etc/mmdvmhost, /opt/Analog_Bridge)
 NoNewPrivileges=true
 PrivateTmp=true
 

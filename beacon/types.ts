@@ -3,7 +3,7 @@
  * & Local Fleet Status module (UDP Multicast 239.255.42.99:49888).
  */
 
-export type BeaconSoftware = 'ASL3' | 'MMDVMHost' | 'DVSwitch' | 'DockStar' | 'Analog_Bridge' | string;
+export type BeaconSoftware = 'MultiStar-Console' | 'ASL3' | 'MMDVMHost' | 'DVSwitch' | 'Analog_Bridge' | string;
 
 export type BeaconMode = 'DMR' | 'YSF' | 'P25' | 'NXDN' | 'D-Star' | 'ASL3' | 'FM' | 'USRP' | string;
 
@@ -27,7 +27,6 @@ export interface NodeBeacon {
   uptimeSec: number;
   lastSeen: number; // Unix epoch ms
   siteNote?: string;
-  containerName?: string;
   isLocal?: boolean;
   simulated?: boolean;
   status?: 'active' | 'delayed' | 'stale';

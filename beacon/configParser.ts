@@ -5,12 +5,10 @@
  *   - /etc/asterisk/rpt.conf & /etc/asterisk/iax.conf (ASL3 node IDs, IAX2 bindport, USRP ports)
  *   - /etc/MMDVM.ini, /etc/mmdvmhost/MMDVM.ini, or local MMDVM_INI_PATH
  *   - /opt/Analog_Bridge/Analog_Bridge.ini (txPort, rxPort, usrpPort, tlvPort)
- *   - /var/run/docker.sock (DockStar / Docker radio containers via read-only Unix socket HTTP)
  *   - Local node-beacon.json manual overrides
  */
 
 import fs from 'fs';
-import http from 'http';
 import os from 'os';
 import path from 'path';
 import type { BeaconOverrideConfig, BeaconRfConfig, NodeBeacon } from './types';
@@ -25,20 +23,6 @@ export interface ScrapedHostRadioConfig {
   activeModes: string[];
   ports: Record<string, number>;
   scrapedSources: string[];
-}
-
-export interface DockerContainerBeaconSeed {
-  containerId: string;
-  containerName: string;
-  image: string;
-  callsign: string;
-  nodeId: string;
-  software: string[];
-  rf: BeaconRfConfig;
-  activeModes: string[];
-  ports: Record<string, number>;
-  webUiUrl: string;
-  siteNote?: string;
 }
 
 async function readTextIfExists(filePath: string): Promise<string | null> {
@@ -115,10 +99,10 @@ export function detectPrimaryLanIp(): string {
     if (!addrs) continue;
     for (const addr of addrs) {
       if (addr.family !== 'IPv4' || addr.internal) continue;
-      // Prefer physical LAN interfaces (eth0, wlan0, enp*, end0) over docker/bridge interfaces
+      // Prefer physical LAN interfaces (eth0, wlan0, enp*, end0) over virtual/VPN interfaces
       let score = 50;
       if (/^(eth|en|wlan|wl)/i.test(iface)) score += 30;
-      if (/^(docker|br-|veth|virbr|tailscale|wg)/i.test(iface)) score -= 35;
+      if (/^(br-|veth|virbr|tailscale|wg)/i.test(iface)) score -= 35;
       if (addr.address.startsWith('192.168.') || addr.address.startsWith('10.')) score += 10;
       candidates.push({ ip: addr.address, score });
     }
@@ -317,140 +301,6 @@ export function parseAnalogBridgeIni(raw: string): {
   return { ports, dmrId, callsign };
 }
 
-/**
- * Inspect running Docker / DockStar radio containers via read-only Unix socket HTTP.
- * Gracefully returns [] when /var/run/docker.sock is absent or inaccessible.
- */
-export async function scrapeDockerRadioContainers(
-  hostIp: string,
-  socketPath = '/var/run/docker.sock',
-): Promise<DockerContainerBeaconSeed[]> {
-  try {
-    await fs.promises.access(socketPath, fs.constants.R_OK);
-  } catch {
-    return [];
-  }
-
-  return new Promise<DockerContainerBeaconSeed[]>((resolve) => {
-    const req = http.request(
-      {
-        socketPath,
-        path: '/containers/json',
-        method: 'GET',
-        timeout: 1500,
-      },
-      (res) => {
-        if ((res.statusCode || 500) >= 400) {
-          res.resume();
-          resolve([]);
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let total = 0;
-        res.on('data', (chunk: Buffer) => {
-          total += chunk.length;
-          if (total <= 2 * 1024 * 1024) chunks.push(chunk);
-        });
-        res.on('end', () => {
-          try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
-            if (!Array.isArray(parsed)) {
-              resolve([]);
-              return;
-            }
-            const RADIO_PATTERN =
-              /(dockstar|allstar|asl|mmdvm|dvswitch|analog_bridge|ysfgateway|p25gateway|nxdngateway|dmrgateway|multistar)/i;
-            const results: DockerContainerBeaconSeed[] = [];
-
-            for (const c of parsed) {
-              if (!c || typeof c !== 'object') continue;
-              const labels: Record<string, string> =
-                c.Labels && typeof c.Labels === 'object' ? c.Labels : {};
-              const hasRadioLabel = Object.keys(labels).some((k) => k.startsWith('com.radio.'));
-              const rawName = Array.isArray(c.Names) && c.Names[0] ? String(c.Names[0]).replace(/^\//, '') : '';
-              const image = String(c.Image || '');
-
-              if (!hasRadioLabel && !RADIO_PATTERN.test(rawName) && !RADIO_PATTERN.test(image)) {
-                continue;
-              }
-
-              const ports: Record<string, number> = {};
-              if (Array.isArray(c.Ports)) {
-                for (const p of c.Ports) {
-                  const pub = Number(p?.PublicPort);
-                  const priv = Number(p?.PrivatePort);
-                  const proto = String(p?.Type || 'udp').toUpperCase();
-                  if (Number.isInteger(pub) && pub >= 1 && pub <= 65535) {
-                    ports[`${priv}/${proto}`] = pub;
-                  }
-                }
-              }
-
-              // Optional com.radio.ports="IAX2:4569,USRP:34001"
-              if (labels['com.radio.ports']) {
-                for (const pair of labels['com.radio.ports'].split(',')) {
-                  const [k, v] = pair.split(':');
-                  const num = parsePortNumber(v);
-                  if (k?.trim() && num) ports[k.trim()] = num;
-                }
-              }
-
-              const softwareSet = new Set<string>(['DockStar']);
-              if (labels['com.radio.software']) {
-                for (const s of labels['com.radio.software'].split(',')) {
-                  if (s.trim()) softwareSet.add(s.trim());
-                }
-              } else {
-                if (/asl|allstar/i.test(rawName + image)) softwareSet.add('ASL3');
-                if (/mmdvm/i.test(rawName + image)) softwareSet.add('MMDVMHost');
-                if (/dvswitch|analog/i.test(rawName + image)) softwareSet.add('DVSwitch');
-              }
-
-              const modes = (labels['com.radio.modes'] || '')
-                .split(',')
-                .map((m) => m.trim())
-                .filter(Boolean);
-
-              const webPort =
-                Object.values(ports).find((p) => p === 80 || p === 8000 || p === 8080 || p === 3000 || p === 3099) ||
-                3099;
-              const defaultWeb = `http://${hostIp}:${webPort}`;
-
-              results.push({
-                containerId: String(c.Id || rawName).slice(0, 16),
-                containerName: rawName || 'radio-container',
-                image,
-                callsign: (labels['com.radio.callsign'] || rawName || 'DOCKSTAR').toUpperCase().slice(0, 16),
-                nodeId: (labels['com.radio.node_id'] || labels['com.radio.nodeid'] || rawName).slice(0, 24),
-                software: Array.from(softwareSet),
-                rf: {
-                  rxFreqMhz: parseFreqMhz(labels['com.radio.rx_mhz'] || labels['com.radio.rx_freq']),
-                  txFreqMhz: parseFreqMhz(labels['com.radio.tx_mhz'] || labels['com.radio.tx_freq']),
-                  toneOrCc: labels['com.radio.tone_or_cc'] || labels['com.radio.cc'] || null,
-                },
-                activeModes: modes.length > 0 ? modes : ['ASL3'],
-                ports,
-                webUiUrl: sanitizeWebUiUrl(labels['com.radio.web_ui_url'], defaultWeb),
-                siteNote: labels['com.radio.note'] || `Container ${image}`,
-              });
-            }
-            resolve(results);
-          } catch {
-            resolve([]);
-          }
-        });
-      },
-    );
-
-    req.on('error', () => resolve([]));
-    req.on('timeout', () => {
-      req.destroy();
-      resolve([]);
-    });
-    req.end();
-  });
-}
-
 export async function loadBeaconOverrides(configPath: string): Promise<BeaconOverrideConfig> {
   const raw = await readTextIfExists(configPath);
   if (!raw) return {};
@@ -567,7 +417,7 @@ export async function scrapeLocalHostConfig(options?: {
   mmdvmFallbackPath?: string;
 }): Promise<ScrapedHostRadioConfig> {
   const scrapedSources: string[] = [];
-  const software = new Set<string>();
+  const software = new Set<string>(['MultiStar-Console']);
   const activeModes = new Set<string>();
   const ports: Record<string, number> = {};
 
@@ -640,7 +490,7 @@ export async function scrapeLocalHostConfig(options?: {
     nodeId,
     dmrId,
     aslNodes,
-    software: software.size > 0 ? Array.from(software) : ['MMDVMHost'],
+    software: Array.from(software),
     rf,
     activeModes: activeModes.size > 0 ? Array.from(activeModes) : ['DMR'],
     ports,

@@ -1,7 +1,7 @@
 /**
  * Standalone Ham Radio Node Discovery Beacon & Local Fleet Status HTTP Server.
  *
- * Runs independently on any ASL3, MMDVMHost, DVSwitch, or DockStar node on port 3099:
+ * Runs independently on any MultiStar-Console, ASL3, MMDVMHost, or DVSwitch node on port 3099:
  *   npm run beacon
  *   # or via systemd: systemctl enable --now radio-beacon.service
  *

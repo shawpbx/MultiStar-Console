@@ -3,8 +3,7 @@
  *
  * - Binds UDP4 port 49888 (reuseAddr: true) and joins multicast group 239.255.42.99
  *   (with optional subnet broadcast 255.255.255.255 via BEACON_USE_BROADCAST=true).
- * - Broadcasts a JSON heartbeat every 10 seconds for the local host and any running
- *   DockStar / Docker radio containers.
+ * - Broadcasts a JSON heartbeat every 10 seconds for the local radio node.
  * - Tracks all peers in an in-memory Map<string, NodeBeacon>:
  *     • Active:  <= 20s since lastSeen
  *     • Delayed: 20s–30s since lastSeen
@@ -24,7 +23,6 @@ import {
   loadBeaconOverrides,
   sanitizeWebUiUrl,
   saveBeaconOverrides,
-  scrapeDockerRadioContainers,
   scrapeLocalHostConfig,
   type ScrapedHostRadioConfig,
 } from './configParser';
@@ -122,7 +120,6 @@ function validateIncomingBeacon(raw: unknown, rinfoAddress?: string): NodeBeacon
     uptimeSec,
     lastSeen: Date.now(),
     siteNote: typeof obj.siteNote === 'string' ? obj.siteNote.trim().slice(0, 160) : undefined,
-    containerName: typeof obj.containerName === 'string' ? obj.containerName.trim().slice(0, 64) : undefined,
     isLocal: false,
     simulated: false,
     status: 'active',
@@ -240,8 +237,8 @@ export class BeaconDaemon {
           const parsed = JSON.parse(msg.toString('utf-8'));
           const peer = validateIncomingBeacon(parsed, rinfo.address);
           if (!peer) return;
-          // Ignore our own host & local Docker container loopback beacons
-          if (peer.instanceId === this.localInstanceId || peer.instanceId.startsWith(`${this.localInstanceId}:`)) {
+          // Ignore our own loopback beacons
+          if (peer.instanceId === this.localInstanceId) {
             return;
           }
           if (!this.peers.has(peer.instanceId) && this.peers.size >= MAX_PEERS) {
@@ -307,20 +304,19 @@ export class BeaconDaemon {
         status: 'active',
       },
       {
-        instanceId: 'sim-dockstar-20802',
+        instanceId: 'sim-multistar-20802',
         nodeId: '20802',
         callsign: 'KE6UPI-B',
-        hostname: 'dockstar-nuc',
+        hostname: 'multistar-pi5',
         ipAddress: `${subnetPrefix}.51`,
-        software: ['DockStar', 'ASL3', 'DVSwitch'],
+        software: ['MultiStar-Console', 'ASL3', 'DVSwitch'],
         rf: { rxFreqMhz: 438.8125, txFreqMhz: 438.8125, toneOrCc: 'CC1' },
         activeModes: ['ASL3', 'DMR', 'USRP'],
         ports: { IAX2: 4569, 'AB USRP TX': 34002, 'AB TLV TX': 31100 },
-        webUiUrl: `http://${subnetPrefix}.51:3099`,
+        webUiUrl: `http://${subnetPrefix}.51:8000`,
         uptimeSec: 92410,
         lastSeen: now - 8_000,
-        siteNote: 'DockStar bridge container · Garage rack',
-        containerName: 'dockstar-asl-20802',
+        siteNote: 'MultiStar-Console bridge node · Garage rack',
         isLocal: false,
         simulated: true,
         status: 'active',
@@ -363,46 +359,7 @@ export class BeaconDaemon {
       bootTimeMs: this.bootTimeMs,
     });
     this.peers.set(this.localInstanceId, localBeacon);
-
-    const emitted: NodeBeacon[] = [localBeacon];
-
-    // Scrape Docker / DockStar radio containers and register/broadcast each as its own beacon
-    const containers = await scrapeDockerRadioContainers(ipAddress);
-    const activeContainerKeys = new Set<string>();
-    for (const c of containers) {
-      const containerInstanceId = `${this.localInstanceId}:docker:${c.containerId}`;
-      activeContainerKeys.add(containerInstanceId);
-      const cBeacon: NodeBeacon = {
-        instanceId: containerInstanceId,
-        nodeId: c.nodeId,
-        callsign: c.callsign,
-        hostname: localBeacon.hostname,
-        ipAddress,
-        software: c.software,
-        rf: c.rf,
-        activeModes: c.activeModes,
-        ports: c.ports,
-        webUiUrl: c.webUiUrl,
-        uptimeSec: localBeacon.uptimeSec,
-        lastSeen: Date.now(),
-        siteNote: c.siteNote,
-        containerName: c.containerName,
-        isLocal: false,
-        simulated: false,
-        status: 'active',
-      };
-      this.peers.set(containerInstanceId, cBeacon);
-      emitted.push(cBeacon);
-    }
-
-    // Prune vanished local Docker containers
-    for (const key of Array.from(this.peers.keys())) {
-      if (key.startsWith(`${this.localInstanceId}:docker:`) && !activeContainerKeys.has(key)) {
-        this.peers.delete(key);
-      }
-    }
-
-    return emitted;
+    return [localBeacon];
   }
 
   private sendBeaconPacket(beacon: NodeBeacon): void {
@@ -421,7 +378,6 @@ export class BeaconDaemon {
       uptimeSec: beacon.uptimeSec,
       lastSeen: beacon.lastSeen,
       siteNote: beacon.siteNote,
-      containerName: beacon.containerName,
     };
     const buf = Buffer.from(JSON.stringify(wirePayload), 'utf-8');
     const targetAddr = this.transportMode === 'broadcast' ? '255.255.255.255' : MULTICAST_GROUP;
