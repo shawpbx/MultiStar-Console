@@ -1,4 +1,4 @@
-> **BETA Doesn't Work**
+> **Beta — "Works with YSF"** — I built this to play around with LAN Beacon. Please use Pi-Star or WPSD for a production install. Once again, this is for testing the LAN Beacon.
 
 # MultiStarConsole
 
@@ -154,3 +154,9 @@ npm run dev
 ## Inspiration
 
 See [`CREDITS.md`](./CREDITS.md) for the open-source amateur radio digital voice contributors who inspired MultiStarConsole.
+
+---
+
+## TERMS OF USE & DISCLAIMER
+
+This software is licensed free of charge strictly for non-commercial amateur radio purposes. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES, LOSS OF DATA, OR OTHER LIABILITY ARISING FROM THE USE, MISUSE, OR INABILITY TO USE THIS SOFTWARE. Users are solely responsible for ensuring their operation complies with all applicable amateur radio regulations.
