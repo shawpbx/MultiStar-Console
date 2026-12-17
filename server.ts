@@ -39,6 +39,7 @@ const YSF_ROOM_RE = /^[A-Za-z0-9._ -]{1,32}$/;
 const DSTAR_REFLECTOR_RE = /^(REF|XRF|DCS|XLX)[0-9]{3}[A-Z]$/;
 const ALLOWED_SYSTEMD_UNITS = new Set<string>([
   'mmdvmhost.service',
+  'multistarconsole-oled.service',
   'ysfgateway.service',
   'p25gateway.service',
   'nxdngateway.service',
@@ -60,6 +61,11 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
     label: 'systemd/multistarconsole-web.service',
     language: 'ini',
     relPath: 'systemd/multistarconsole-web.service',
+  },
+  'systemd/multistarconsole-oled.service': {
+    label: 'systemd/multistarconsole-oled.service',
+    language: 'ini',
+    relPath: 'systemd/multistarconsole-oled.service',
   },
   'systemd/mmdvmhost.service': {
     label: 'systemd/mmdvmhost.service',
@@ -92,6 +98,7 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
   'config/NXDNGateway.ini': { label: 'config/NXDNGateway.ini', language: 'ini', relPath: 'config/NXDNGateway.ini' },
   'config/CrossMode.ini': { label: 'config/CrossMode.ini', language: 'ini', relPath: 'config/CrossMode.ini' },
   'backend/main.py': { label: 'backend/main.py', language: 'python', relPath: 'backend/main.py' },
+  'backend/oled_daemon.py': { label: 'backend/oled_daemon.py', language: 'python', relPath: 'backend/oled_daemon.py' },
   'backend/mmdvm_parser.py': { label: 'backend/mmdvm_parser.py', language: 'python', relPath: 'backend/mmdvm_parser.py' },
   'CREDITS.md': { label: 'CREDITS.md', language: 'markdown', relPath: 'CREDITS.md' },
 };

@@ -1,0 +1,22 @@
+[Unit]
+Description=MultiStarConsole I2C OLED Display Daemon
+After=local-fs.target mmdvmhost.service
+Wants=mmdvmhost.service
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+SupplementaryGroups=i2c
+WorkingDirectory=/opt/multistarconsole
+Environment="MMDVM_INI_PATH=/etc/mmdvmhost/MMDVM.ini"
+Environment="MMDVM_LOG_DIR=/var/log/mmdvm"
+Environment="MMDVM_STDOUT_LOG=/var/log/mmdvm/mmdvmhost-stdout.log"
+Environment="MMDVM_SERVICE=mmdvmhost.service"
+Environment="OLED_I2C_BUS=/dev/i2c-1"
+ExecStart=/opt/multistarconsole/venv/bin/python -m backend.oled_daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

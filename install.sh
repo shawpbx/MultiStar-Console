@@ -179,7 +179,7 @@ fi
 if ! id -u mmdvm >/dev/null 2>&1; then
   useradd --system --gid mmdvm --no-create-home --shell /usr/sbin/nologin mmdvm
 fi
-usermod -aG dialout mmdvm
+usermod -aG dialout,tty mmdvm
 if getent group gpio >/dev/null; then
   usermod -aG gpio mmdvm
 fi
@@ -190,10 +190,20 @@ fi
 if ! id -u multistarconsole >/dev/null 2>&1; then
   useradd --system --gid mmdvm --no-create-home --shell /usr/sbin/nologin multistarconsole
 fi
-usermod -aG mmdvm,dialout multistarconsole
+usermod -aG mmdvm,dialout,tty multistarconsole
 if getent group i2c >/dev/null; then
   usermod -aG i2c multistarconsole
 fi
+
+# Ensure serial modems (/dev/ttyAMA*, /dev/ttyACM*, /dev/ttyUSB*) and I2C OLED (/dev/i2c-*)
+# always have consistent group permissions for least-privilege systemd services.
+cat > /etc/udev/rules.d/99-multistarconsole-hardware.rules <<'EOF'
+KERNEL=="ttyAMA[0-9]*|ttyACM[0-9]*|ttyUSB[0-9]*|ttyS[0-9]*", GROUP="dialout", MODE="0660"
+KERNEL=="i2c-[0-9]*", GROUP="i2c", MODE="0660"
+EOF
+chmod 0644 /etc/udev/rules.d/99-multistarconsole-hardware.rules
+udevadm control --reload-rules 2>/dev/null || true
+udevadm trigger --subsystem-match=tty --subsystem-match=i2c-dev 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # 3b. Configure Raspberry Pi 4/5 GPIO UART (/dev/ttyAMA0 & /dev/serial0)
@@ -229,12 +239,12 @@ configure_raspberry_pi_gpio_uart() {
   log "Detected ${pi_model} — configuring GPIO pins 14/15 UART (/dev/ttyAMA0) for MMDVM hats..."
 
   # Free GPIO UART from Linux serial login console
-  systemctl disable --now serial-getty@ttyAMA0.service serial-getty@serial0.service 2>/dev/null || true
-  systemctl mask serial-getty@ttyAMA0.service serial-getty@serial0.service 2>/dev/null || true
+  systemctl disable --now serial-getty@ttyAMA0.service serial-getty@serial0.service serial-getty@ttyS0.service 2>/dev/null || true
+  systemctl mask serial-getty@ttyAMA0.service serial-getty@serial0.service serial-getty@ttyS0.service 2>/dev/null || true
 
-  if [[ -f "${cmdline}" ]] && grep -Eq '(^|[[:space:]])console=(serial0|ttyAMA0),[0-9]+' "${cmdline}"; then
+  if [[ -f "${cmdline}" ]] && grep -Eq '(^|[[:space:]])(console|kgdboc)=(serial0|ttyAMA0|ttyS0),[0-9]+' "${cmdline}"; then
     [[ -f "${cmdline}.multistarconsole.bak" ]] || cp -a "${cmdline}" "${cmdline}.multistarconsole.bak"
-    sed -i -E 's/(^|[[:space:]])console=(serial0|ttyAMA0),[0-9]+//g; s/[[:space:]]+/ /g; s/^ //; s/ $//' "${cmdline}"
+    sed -i -E 's/(^|[[:space:]])(console|kgdboc)=(serial0|ttyAMA0|ttyS0),[0-9]+//g; s/[[:space:]]+/ /g; s/^ //; s/ $//' "${cmdline}"
     NEEDS_REBOOT=1
   fi
 
@@ -250,7 +260,8 @@ configure_raspberry_pi_gpio_uart() {
       sed -i -E 's/^[[:space:]]*(dtparam=uart0_console.*)$/# \1 # disabled by MultiStarConsole/' "${cfg}"
       NEEDS_REBOOT=1
     fi
-    desired_block=$'# --- MultiStarConsole Hardware Config ---\n[all]\ndtparam=uart0=on\ndtparam=i2c_arm=on\n# --- End MultiStarConsole Hardware Config ---'
+    # On Raspberry Pi 5 (RP1), dtoverlay=uart0-pi5 routes GPIO 14/15 to /dev/ttyAMA0
+    desired_block=$'# --- MultiStarConsole Hardware Config ---\n[all]\ndtparam=uart0=on\ndtoverlay=uart0-pi5\ndtparam=i2c_arm=on\n# --- End MultiStarConsole Hardware Config ---'
   else
     # Raspberry Pi 4 and earlier: route hardware PL011 (/dev/ttyAMA0) to GPIO 14/15
     systemctl disable --now hciuart.service 2>/dev/null || true
@@ -345,40 +356,7 @@ ensure_build_swap
 
 log "Building MMDVMHost (jobs: ${BUILD_JOBS})..."
 git clone --depth 1 https://github.com/g4klx/MMDVMHost.git "${BUILD_DIR}/MMDVMHost"
-
-build_mmdvmhost() {
-  local src="${BUILD_DIR}/MMDVMHost"
-  local use_oled_makefile=0
-
-  # If upstream MMDVMHost ships Makefile.Pi.OLED, try building ArduiPi_OLED + OLED target
-  if [[ -f "${src}/Makefile.Pi.OLED" ]] && [[ -r /proc/device-tree/model ]]; then
-    log "Detected Makefile.Pi.OLED on Raspberry Pi — attempting ArduiPi_OLED build..."
-    if git clone --depth 1 https://github.com/hallard/ArduiPi_OLED.git "${BUILD_DIR}/ArduiPi_OLED"; then
-      if (cd "${BUILD_DIR}/ArduiPi_OLED" && make -j"${BUILD_JOBS}" && make install && ldconfig); then
-        use_oled_makefile=1
-      else
-        log "ArduiPi_OLED build skipped on this platform — falling back to standard MMDVMHost Makefile."
-      fi
-    fi
-  fi
-
-  pushd "${src}" >/dev/null
-  if [[ -f Makefile ]] && grep -q '^GitVersion\.h:' Makefile; then
-    make GitVersion.h
-  fi
-  if [[ "${use_oled_makefile}" -eq 1 ]]; then
-    if ! make -f Makefile.Pi.OLED -j"${BUILD_JOBS}"; then
-      log "Makefile.Pi.OLED failed — falling back to standard Makefile."
-      make clean || true
-      make -j"${BUILD_JOBS}"
-    fi
-  else
-    make -j"${BUILD_JOBS}"
-  fi
-  popd >/dev/null
-}
-
-build_mmdvmhost
+build_make_target "${BUILD_DIR}/MMDVMHost"
 install_compiled_binary "${BUILD_DIR}/MMDVMHost" "MMDVMHost" "MMDVMHost" "MMDVM-Host"
 
 log "Building YSFGateway..."
@@ -481,32 +459,30 @@ if systemctl list-unit-files dockstar-web.service >/dev/null 2>&1; then
   rm -rf /etc/systemd/system/dockstar-web.service.d
 fi
 
-for unit in multistarconsole-web.service mmdvmhost.service ysfgateway.service p25gateway.service nxdngateway.service; do
+for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service p25gateway.service nxdngateway.service; do
   install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
 
-# Grant gpio/i2c supplementary groups to mmdvmhost.service & multistarconsole-web.service when present
-MMDVM_EXTRA_GROUPS="dialout"
+# Grant dialout/tty/gpio/i2c supplementary groups to mmdvmhost.service & multistarconsole-web.service
+MMDVM_EXTRA_GROUPS="dialout tty"
 if getent group gpio >/dev/null; then
   MMDVM_EXTRA_GROUPS="${MMDVM_EXTRA_GROUPS} gpio"
 fi
 if getent group i2c >/dev/null; then
   MMDVM_EXTRA_GROUPS="${MMDVM_EXTRA_GROUPS} i2c"
 fi
-if [[ "${MMDVM_EXTRA_GROUPS}" != "dialout" ]]; then
-  install -d -m 0755 /etc/systemd/system/mmdvmhost.service.d
-  cat > /etc/systemd/system/mmdvmhost.service.d/gpio.conf <<EOF
+install -d -m 0755 /etc/systemd/system/mmdvmhost.service.d
+cat > /etc/systemd/system/mmdvmhost.service.d/gpio.conf <<EOF
 [Service]
 SupplementaryGroups=${MMDVM_EXTRA_GROUPS}
 EOF
-  chmod 0644 /etc/systemd/system/mmdvmhost.service.d/gpio.conf
-fi
+chmod 0644 /etc/systemd/system/mmdvmhost.service.d/gpio.conf
 
 if getent group i2c >/dev/null; then
   install -d -m 0755 /etc/systemd/system/multistarconsole-web.service.d
   cat > /etc/systemd/system/multistarconsole-web.service.d/i2c.conf <<'EOF'
 [Service]
-SupplementaryGroups=dialout i2c
+SupplementaryGroups=dialout tty i2c
 EOF
   chmod 0644 /etc/systemd/system/multistarconsole-web.service.d/i2c.conf
 fi
@@ -519,6 +495,9 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /usr/bin/systemctl start mmdvmhost.service, \
   /usr/bin/systemctl stop mmdvmhost.service, \
   /usr/bin/systemctl restart mmdvmhost.service, \
+  /usr/bin/systemctl start multistarconsole-oled.service, \
+  /usr/bin/systemctl stop multistarconsole-oled.service, \
+  /usr/bin/systemctl restart multistarconsole-oled.service, \
   /usr/bin/systemctl start ysfgateway.service, \
   /usr/bin/systemctl stop ysfgateway.service, \
   /usr/bin/systemctl restart ysfgateway.service, \
@@ -546,6 +525,9 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /bin/systemctl start mmdvmhost.service, \
   /bin/systemctl stop mmdvmhost.service, \
   /bin/systemctl restart mmdvmhost.service, \
+  /bin/systemctl start multistarconsole-oled.service, \
+  /bin/systemctl stop multistarconsole-oled.service, \
+  /bin/systemctl restart multistarconsole-oled.service, \
   /bin/systemctl start ysfgateway.service, \
   /bin/systemctl stop ysfgateway.service, \
   /bin/systemctl restart ysfgateway.service, \
@@ -584,6 +566,7 @@ rm -f /etc/sudoers.d/dockstar
 log "Enabling and starting systemd services..."
 systemctl daemon-reload
 systemctl enable --now multistarconsole-web.service
+systemctl enable --now multistarconsole-oled.service || true
 systemctl enable --now ysfgateway.service p25gateway.service nxdngateway.service
 systemctl enable --now mmdvmhost.service || true
 
@@ -602,17 +585,19 @@ cat <<EOF
  Next steps:
    1. Open http://${HOST_IP}:8000 -> Setup -> Configuration
    2. Set your Callsign, DMR ID, TX/RX Frequency, and Hardware Profile (USB or Pi GPIO Simplex/Duplex)
-   3. Enable your desired digital modes and click "Save & Restart MMDVMHost"
+   3. Enable OLED Display (Type 3 = 0.96" SSD1306, Type 6 = 1.3" SH1106) if attached via I2C
+   4. Enable your desired digital modes and click "Save & Restart MMDVMHost"
 
  Useful commands:
-   systemctl status multistarconsole-web mmdvmhost ysfgateway p25gateway nxdngateway
+   systemctl status multistarconsole-web multistarconsole-oled mmdvmhost ysfgateway p25gateway nxdngateway
    journalctl -u mmdvmhost -f
+   journalctl -u multistarconsole-oled -f
    tail -f ${LOG_DIR}/mmdvmhost-stdout.log
 ========================================================================
 EOF
 
-if [[ "${NEEDS_REBOOT}" -eq 1 ]]; then
+if [[ "${NEEDS_REBOOT}" -eq 1 ]] || ([[ -r /proc/device-tree/model ]] && grep -qi "Raspberry Pi" /proc/device-tree/model && [[ ! -e /dev/ttyAMA0 ]]); then
   echo ""
-  echo "[MultiStarConsole] IMPORTANT: Raspberry Pi GPIO UART (/dev/ttyAMA0) settings were updated."
-  echo "[MultiStarConsole] Please run 'sudo reboot' before using a GPIO Simplex or Duplex MMDVM hat."
+  echo "[MultiStarConsole] IMPORTANT: Raspberry Pi GPIO UART (/dev/ttyAMA0) / I2C (/dev/i2c-1) settings require a reboot."
+  echo "[MultiStarConsole] Please run 'sudo reboot' before using a GPIO Simplex/Duplex MMDVM hat or I2C OLED display."
 fi

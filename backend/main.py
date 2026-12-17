@@ -69,6 +69,7 @@ YSF_ROOM_RE = re.compile(r"^[A-Za-z0-9._ -]{1,32}$")
 DSTAR_REFLECTOR_RE = re.compile(r"^(REF|XRF|DCS|XLX)[0-9]{3}[A-Z]$")
 ALLOWED_SYSTEMD_UNITS = {
     "mmdvmhost.service",
+    "multistarconsole-oled.service",
     "ysfgateway.service",
     "p25gateway.service",
     "nxdngateway.service",
@@ -85,6 +86,7 @@ if MMDVM_SERVICE not in ALLOWED_SYSTEMD_UNITS:
 INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("install.sh", "bash", "install.sh"),
     ("systemd/multistarconsole-web.service", "ini", "systemd/multistarconsole-web.service"),
+    ("systemd/multistarconsole-oled.service", "ini", "systemd/multistarconsole-oled.service"),
     ("systemd/mmdvmhost.service", "ini", "systemd/mmdvmhost.service"),
     ("systemd/ysfgateway.service", "ini", "systemd/ysfgateway.service"),
     ("systemd/p25gateway.service", "ini", "systemd/p25gateway.service"),
@@ -96,6 +98,7 @@ INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("config/NXDNGateway.ini", "ini", "config/NXDNGateway.ini"),
     ("config/CrossMode.ini", "ini", "config/CrossMode.ini"),
     ("backend/main.py", "python", "backend/main.py"),
+    ("backend/oled_daemon.py", "python", "backend/oled_daemon.py"),
     ("backend/mmdvm_parser.py", "python", "backend/mmdvm_parser.py"),
     ("CREDITS.md", "markdown", "CREDITS.md"),
 ]
@@ -874,6 +877,11 @@ async def api_get_config():
 @app.put("/api/config")
 async def api_update_config(payload: MmdvmConfigPayload):
     write_config_preserving_comments(payload)
+    if not MOCK_MODE:
+        try:
+            _run_systemctl_control("restart", "multistarconsole-oled.service")
+        except Exception:
+            pass
     return {"ok": True, "config": read_config_dict()}
 
 
