@@ -16,7 +16,8 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-ALLOWED_DGID_TYPES = ("Gateway", "Parrot", "YSF", "FCS", "IMRS")
+ALLOWED_DGID_TYPES = ("Gateway", "Parrot", "YSF", "FCS", "IMRS", "YSF2DMR", "YSF2P25", "YSF2NXDN")
+DGID_BRIDGE_TYPES = ("YSF2DMR", "YSF2P25", "YSF2NXDN")
 HOST_RE = re.compile(r"^[a-zA-Z0-9.-]{1,128}$")
 DGID_SECTION_RE = re.compile(r"^DGId=(\d{1,2})$", re.IGNORECASE)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent

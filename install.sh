@@ -395,11 +395,25 @@ git clone --depth 1 https://github.com/g4klx/NXDNClients.git "${BUILD_DIR}/NXDNC
 build_make_target "${BUILD_DIR}/NXDNClients/NXDNGateway"
 install_compiled_binary "${BUILD_DIR}/NXDNClients/NXDNGateway" "NXDNGateway" "NXDNGateway" "NXDN-Gateway"
 
+log "Building YSF2DMR, YSF2P25, and YSF2NXDN cross-mode bridges (MMDVM_CM)..."
+if git clone --depth 1 https://github.com/juribeparada/MMDVM_CM.git "${BUILD_DIR}/MMDVM_CM"; then
+  for cm_bin in YSF2DMR YSF2P25 YSF2NXDN; do
+    if [[ -d "${BUILD_DIR}/MMDVM_CM/${cm_bin}" ]]; then
+      build_make_target "${BUILD_DIR}/MMDVM_CM/${cm_bin}" || log "Warning: ${cm_bin} build skipped."
+      if [[ -x "${BUILD_DIR}/MMDVM_CM/${cm_bin}/${cm_bin}" ]]; then
+        install -m 0755 "${BUILD_DIR}/MMDVM_CM/${cm_bin}/${cm_bin}" "/usr/local/bin/${cm_bin}"
+      fi
+    fi
+  done
+else
+  log "Warning: MMDVM_CM clone skipped; you can compile YSF2DMR/YSF2P25/YSF2NXDN later."
+fi
+
 # ---------------------------------------------------------------------------
 # 6. Seed Clean Default Configuration & Lookup Files
 # ---------------------------------------------------------------------------
 log "Installing clean default configs into ${CONFIG_DIR} and log dir ${LOG_DIR}..."
-install -d -m 0770 -o mmdvm -g mmdvm "${CONFIG_DIR}"
+install -d -m 0770 -o mmdvm -g mmdvm "${CONFIG_DIR}" "${CONFIG_DIR}/dgid"
 install -d -m 0775 -o mmdvm -g mmdvm "${LOG_DIR}"
 install -d -m 0755 /usr/local/share/p25gateway/Audio /usr/local/share/nxdngateway/Audio
 
@@ -493,7 +507,7 @@ if systemctl list-unit-files dockstar-web.service >/dev/null 2>&1; then
   rm -rf /etc/systemd/system/dockstar-web.service.d
 fi
 
-for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service; do
+for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
   install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
 
@@ -599,6 +613,24 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /bin/systemctl start dmr2nxdn.service, \
   /bin/systemctl stop dmr2nxdn.service, \
   /bin/systemctl restart dmr2nxdn.service, \
+  /usr/bin/systemctl start multistar-ysf2dmr@[0-9][0-9].service, \
+  /usr/bin/systemctl stop multistar-ysf2dmr@[0-9][0-9].service, \
+  /usr/bin/systemctl restart multistar-ysf2dmr@[0-9][0-9].service, \
+  /usr/bin/systemctl start multistar-ysf2p25@[0-9][0-9].service, \
+  /usr/bin/systemctl stop multistar-ysf2p25@[0-9][0-9].service, \
+  /usr/bin/systemctl restart multistar-ysf2p25@[0-9][0-9].service, \
+  /usr/bin/systemctl start multistar-ysf2nxdn@[0-9][0-9].service, \
+  /usr/bin/systemctl stop multistar-ysf2nxdn@[0-9][0-9].service, \
+  /usr/bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service, \
+  /bin/systemctl start multistar-ysf2dmr@[0-9][0-9].service, \
+  /bin/systemctl stop multistar-ysf2dmr@[0-9][0-9].service, \
+  /bin/systemctl restart multistar-ysf2dmr@[0-9][0-9].service, \
+  /bin/systemctl start multistar-ysf2p25@[0-9][0-9].service, \
+  /bin/systemctl stop multistar-ysf2p25@[0-9][0-9].service, \
+  /bin/systemctl restart multistar-ysf2p25@[0-9][0-9].service, \
+  /bin/systemctl start multistar-ysf2nxdn@[0-9][0-9].service, \
+  /bin/systemctl stop multistar-ysf2nxdn@[0-9][0-9].service, \
+  /bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service, \
   /usr/local/sbin/multistarconsole-update ""
 
 multistarconsole ALL=(root) NOPASSWD: MULTISTARCONSOLE_SYSTEMCTL

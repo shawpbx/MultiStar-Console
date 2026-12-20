@@ -1,0 +1,18 @@
+[Unit]
+Description=MultiStarConsole YSF2NXDN Cross-Mode Bridge (DG-ID %i)
+After=network-online.target dgidgateway.service nxdngateway.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+WorkingDirectory=/var/log/mmdvm
+ExecStart=/usr/local/bin/YSF2NXDN /etc/mmdvmhost/dgid/ysf2nxdn-dgid%i.ini
+StandardOutput=append:/var/log/mmdvm/ysf2nxdn-dgid%i-stdout.log
+StandardError=append:/var/log/mmdvm/ysf2nxdn-dgid%i-stderr.log
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

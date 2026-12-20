@@ -9,13 +9,17 @@ const DIRECTORY_TREE = `multistarconsole/
 │   ├── mmdvmhost.service            # MMDVMHost daemon (user mmdvm, dialout group, stdout log)
 │   ├── ysfgateway.service           # YSFGateway (System Fusion reflector gateway)
 │   ├── ysfparrot.service            # YSFParrot (Local System Fusion audio echo test server)
-│   ├── dgidgateway.service          # DGIdGateway (System Fusion DG-ID routing gateway)
+│   ├── dgidgateway.service          # DGIdGateway (100-channel System Fusion DG-ID multiplexer)
+│   ├── multistar-ysf2dmr@.service   # Per-DG-ID YSF2DMR bridge instance (/etc/mmdvmhost/dgid/)
+│   ├── multistar-ysf2p25@.service   # Per-DG-ID YSF2P25 bridge instance (/etc/mmdvmhost/dgid/)
+│   ├── multistar-ysf2nxdn@.service  # Per-DG-ID YSF2NXDN bridge instance (/etc/mmdvmhost/dgid/)
 │   ├── p25gateway.service           # P25Gateway (APCO Project 25 gateway)
 │   ├── nxdngateway.service          # NXDNGateway (NXDN digital voice gateway)
 │   └── multistarconsole-mosquitto.conf # Loopback-only 127.0.0.1:1883 MQTT broker for g4klx daemons
 ├── backend/
 │   ├── main.py                      # FastAPI SSE log stream, INI APIs, USB scanner & systemctl
 │   ├── ysf_services.py              # YSFParrot & DGIdGateway INI + port-chaining manager
+│   ├── port_broker.py               # Central UDP port broker & per-DG-ID bridge INI generator
 │   ├── mmdvm_parser.py              # Standard MMDVM-YYYY-MM-DD.log voice header/end parser
 │   └── requirements.txt             # fastapi, uvicorn[standard], pydantic
 ├── config/

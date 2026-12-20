@@ -8,6 +8,24 @@ import dotenv from 'dotenv';
 import express, { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { BeaconDaemon } from './beacon/beaconDaemon';
+import {
+  ALLOWED_DGID_TYPES,
+  DGID_BRIDGE_TYPES,
+  OUTBOUND_POOLS,
+  type DgidRouteRecord,
+  type StoredBridgeInstance,
+  allocateRouteResources,
+  bridgeServiceUnit,
+  buildPortBrokerSummary,
+  generateBridgeIniFiles,
+  loadDgidInstances,
+  publicBridgePayload,
+  readGlobalCrossModeConflicts,
+  readStationMeta,
+  rebalanceAllRoutes,
+  sanitizeBridgeInstance,
+  saveDgidInstances,
+} from './backend/portBroker';
 
 dotenv.config();
 
@@ -52,6 +70,11 @@ const ALLOWED_SYSTEMD_UNITS = new Set<string>([
   'ysf2nxdn.service',
   'dmr2nxdn.service',
 ]);
+const DGID_TEMPLATE_UNIT_RE = /^multistar-ysf2(dmr|p25|nxdn)@[0-9]{2}\.service$/;
+
+function isAllowedSystemdUnit(unit: string): boolean {
+  return ALLOWED_SYSTEMD_UNITS.has(unit) || DGID_TEMPLATE_UNIT_RE.test(unit);
+}
 
 if (!ALLOWED_SYSTEMD_UNITS.has(MMDVM_SERVICE)) {
   throw new Error(`Unsupported MMDVM_SERVICE environment value: ${MMDVM_SERVICE}`);
@@ -95,6 +118,21 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
     language: 'ini',
     relPath: 'systemd/dgidgateway.service',
   },
+  'systemd/multistar-ysf2dmr@.service': {
+    label: 'systemd/multistar-ysf2dmr@.service',
+    language: 'ini',
+    relPath: 'systemd/multistar-ysf2dmr@.service',
+  },
+  'systemd/multistar-ysf2p25@.service': {
+    label: 'systemd/multistar-ysf2p25@.service',
+    language: 'ini',
+    relPath: 'systemd/multistar-ysf2p25@.service',
+  },
+  'systemd/multistar-ysf2nxdn@.service': {
+    label: 'systemd/multistar-ysf2nxdn@.service',
+    language: 'ini',
+    relPath: 'systemd/multistar-ysf2nxdn@.service',
+  },
   'systemd/p25gateway.service': {
     label: 'systemd/p25gateway.service',
     language: 'ini',
@@ -119,6 +157,11 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
     label: 'backend/ysf_services.py',
     language: 'python',
     relPath: 'backend/ysf_services.py',
+  },
+  'backend/port_broker.py': {
+    label: 'backend/port_broker.py',
+    language: 'python',
+    relPath: 'backend/port_broker.py',
   },
   'beacon/beaconDaemon.ts': {
     label: 'beacon/beaconDaemon.ts',
@@ -698,7 +741,7 @@ const mockBridgeRunning: Record<CrossModeBridgeId, boolean> = {
 };
 
 async function querySystemdUnit(unit: string): Promise<{ running: boolean; state: string; rawStatus: string }> {
-  if (!ALLOWED_SYSTEMD_UNITS.has(unit)) {
+  if (!isAllowedSystemdUnit(unit)) {
     throw new Error(`Unsupported systemd unit: ${unit}`);
   }
   const { stdout, stderr } = await execFileAsync(
@@ -731,7 +774,7 @@ async function runSystemctlControl(action: 'start' | 'stop' | 'restart', unit: s
   if (!ALLOWED_ACTIONS.has(action)) {
     throw new Error('Unsupported systemd action');
   }
-  if (!ALLOWED_SYSTEMD_UNITS.has(unit)) {
+  if (!isAllowedSystemdUnit(unit)) {
     throw new Error(`Unsupported systemd unit: ${unit}`);
   }
   const isRoot = typeof process.geteuid === 'function' && process.geteuid() === 0;
@@ -3207,8 +3250,7 @@ async function startServer() {
   }, 5000);
   agentScheduler.unref?.();
 
-  // 7b. YSFParrot & DGIdGateway Service Control and DG-ID Routing Configuration
-  const ALLOWED_DGID_TYPES = new Set(['Gateway', 'Parrot', 'YSF', 'FCS', 'IMRS']);
+  // 7b. YSFParrot, DGIdGateway & Central UDP Port Broker Configuration
   const YSF_SERVICE_UNITS: Record<string, string> = {
     ysfgateway: 'ysfgateway.service',
     ysfparrot: 'ysfparrot.service',
@@ -3219,6 +3261,7 @@ async function startServer() {
     ysfparrot: true,
     dgidgateway: false,
   };
+  const mockDgidInstances: Record<string, boolean> = {};
 
   const ensureDgidIniPath = (): string => {
     const cfgDir = path.dirname(MMDVM_INI_PATH);
@@ -3323,6 +3366,83 @@ async function startServer() {
     };
   };
 
+  const getDgidInstanceState = async (unit: string) => {
+    if (MOCK_MODE) {
+      const running = Boolean(mockDgidInstances[unit]);
+      return { running, state: running ? 'RUNNING' : 'STOPPED' };
+    }
+    try {
+      const st = await querySystemdUnit(unit);
+      return { running: st.running, state: st.state };
+    } catch {
+      return { running: false, state: 'UNAVAILABLE' };
+    }
+  };
+
+  const writeDgidIniFromRoutes = (
+    existing: ReturnType<typeof readDgidConfig>,
+    rfHang: number,
+    netHang: number,
+    bleep: boolean,
+    debug: boolean,
+    cleanRoutes: DgidRouteRecord[],
+  ) => {
+    const existingSec = parseIniToSections(existing.rawIni);
+    const info = existingSec.Info || {};
+    const lines: string[] = [
+      '[General]',
+      `Callsign=${existing.callsign}`,
+      `Suffix=${existing.suffix}`,
+      `Id=${existing.id}`,
+      `RptAddress=${existing.rptAddress}`,
+      `RptPort=${existing.rptPort}`,
+      `LocalAddress=${existing.localAddress}`,
+      `LocalPort=${existing.localPort}`,
+      `RFHangTime=${rfHang}`,
+      `NetHangTime=${netHang}`,
+      `Bleep=${bleep ? 1 : 0}`,
+      `Debug=${debug ? 1 : 0}`,
+      'Daemon=0',
+      '',
+      '[Info]',
+      `RXFrequency=${info.RXFrequency || '430000000'}`,
+      `TXFrequency=${info.TXFrequency || '430000000'}`,
+      `Power=${info.Power || '1'}`,
+      `Latitude=${info.Latitude || '0.0'}`,
+      `Longitude=${info.Longitude || '0.0'}`,
+      `Height=${info.Height || '0'}`,
+      `Name=${info.Name || ''}`,
+      `Description=${info.Description || ''}`,
+      '',
+      '[Log]',
+      '# Logging levels, 0=No logging',
+      'DisplayLevel=1',
+      'MQTTLevel=1',
+      '',
+      '[MQTT]',
+      'Address=127.0.0.1',
+      'Port=1883',
+      'Keepalive=60',
+      'Auth=0',
+      'Name=dgid-gateway',
+    ];
+    for (const r of cleanRoutes) {
+      lines.push('', `[DGId=${r.dgId}]`);
+      if (r.comment) lines.push(`# ${r.comment}`);
+      lines.push(
+        `Type=${r.type}`,
+        `Static=${r.static ? 1 : 0}`,
+        `Address=${r.address}`,
+        `Port=${r.port}`,
+        `Local=${r.local}`,
+        `RFHangTime=${r.rfHangTime}`,
+        `NetHangTime=${r.netHangTime}`,
+        `Debug=${r.debug ? 1 : 0}`,
+      );
+    }
+    fs.writeFileSync(existing.iniPath, `${lines.join('\n')}\n`, 'utf-8');
+  };
+
   const buildYsfServicesPayload = async () => {
     const cfgDir = path.dirname(MMDVM_INI_PATH);
     const ysfPath = path.join(cfgDir, 'YSFGateway.ini');
@@ -3347,16 +3467,48 @@ async function startServer() {
     ]);
 
     const dgidCfg = readDgidConfig();
+    const parrotPort = readYsfParrotPort();
     const routingMode = dgidSt.running || ysfLocalPort !== 4200 ? 'dgidgateway' : 'ysfgateway';
+    const instances = loadDgidInstances(cfgDir);
+    const stationMeta = readStationMeta(cfgDir);
+
+    const enrichedRoutes = await Promise.all(
+      dgidCfg.routes.map(async (route) => {
+        if (!DGID_BRIDGE_TYPES.has(route.type)) {
+          return { ...route, bridgeConfig: null };
+        }
+        let inst = instances[route.dgId];
+        if (!inst) {
+          const [poolLo] = OUTBOUND_POOLS[route.type];
+          inst = sanitizeBridgeInstance(route.dgId, route.type, null, undefined, stationMeta, poolLo + route.dgId);
+          instances[route.dgId] = inst;
+        }
+        const unit = bridgeServiceUnit(route.type, route.dgId) || '';
+        const st = unit ? await getDgidInstanceState(unit) : { running: false, state: 'STOPPED' };
+        return {
+          ...route,
+          bridgeConfig: publicBridgePayload(route, inst, cfgDir, stationMeta, st.running, st.state),
+        };
+      }),
+    );
+
+    const portBroker = buildPortBrokerSummary(cfgDir, dgidCfg.routes, instances, parrotPort, routingMode);
+    const binaries = {
+      ysfParrot: MOCK_MODE ? true : fs.existsSync('/usr/local/bin/YSFParrot'),
+      dgIdGateway: MOCK_MODE ? true : fs.existsSync('/usr/local/bin/DGIdGateway'),
+      ysf2dmr: MOCK_MODE ? true : fs.existsSync('/usr/local/bin/YSF2DMR'),
+      ysf2p25: MOCK_MODE ? true : fs.existsSync('/usr/local/bin/YSF2P25'),
+      ysf2nxdn: MOCK_MODE ? true : fs.existsSync('/usr/local/bin/YSF2NXDN'),
+    };
 
     return {
       routingMode,
       ysfParrot: {
         service: 'ysfparrot.service',
-        port: readYsfParrotPort(),
+        port: parrotPort,
         running: parrotSt.running,
         state: parrotSt.state,
-        binaryInstalled: MOCK_MODE ? true : fs.existsSync('/usr/local/bin/YSFParrot'),
+        binaryInstalled: binaries.ysfParrot,
       },
       ysfGateway: {
         service: 'ysfgateway.service',
@@ -3368,11 +3520,14 @@ async function startServer() {
       },
       dgIdGateway: {
         ...dgidCfg,
+        routes: enrichedRoutes,
         service: 'dgidgateway.service',
         running: dgidSt.running,
         state: dgidSt.state,
-        binaryInstalled: MOCK_MODE ? true : fs.existsSync('/usr/local/bin/DGIdGateway'),
+        binaryInstalled: binaries.dgIdGateway,
       },
+      binaries,
+      portBroker,
       mockMode: MOCK_MODE,
     };
   };
@@ -3425,18 +3580,8 @@ async function startServer() {
 
         const seenDgIds = new Set<number>();
         const seenLocals = new Set<number>();
-        const cleanRoutes: Array<{
-          dgId: number;
-          type: string;
-          static: boolean;
-          address: string;
-          port: number;
-          local: number;
-          rfHangTime: number;
-          netHangTime: number;
-          debug: boolean;
-          comment: string;
-        }> = [];
+        const cleanRoutes: DgidRouteRecord[] = [];
+        const rawByDgId = new Map<number, Record<string, unknown>>();
 
         for (const r of dg.routes) {
           const dgId = Number(r.dgId);
@@ -3483,6 +3628,7 @@ async function startServer() {
             res.status(400).json({ detail: `Invalid hang times for DG-ID ${dgId}.` });
             return;
           }
+          rawByDgId.set(dgId, r as Record<string, unknown>);
           cleanRoutes.push({
             dgId,
             type,
@@ -3497,66 +3643,43 @@ async function startServer() {
           });
         }
         cleanRoutes.sort((a, b) => a.dgId - b.dgId);
+        writeDgidIniFromRoutes(existing, rfHang, netHang, Boolean(dg.bleep), Boolean(dg.debug), cleanRoutes);
 
-        const existingSec = parseIniToSections(existing.rawIni);
-        const info = existingSec.Info || {};
-        const lines: string[] = [
-          '[General]',
-          `Callsign=${existing.callsign}`,
-          `Suffix=${existing.suffix}`,
-          `Id=${existing.id}`,
-          `RptAddress=${existing.rptAddress}`,
-          `RptPort=${existing.rptPort}`,
-          `LocalAddress=${existing.localAddress}`,
-          `LocalPort=${existing.localPort}`,
-          `RFHangTime=${rfHang}`,
-          `NetHangTime=${netHang}`,
-          `Bleep=${dg.bleep ? 1 : 0}`,
-          `Debug=${dg.debug ? 1 : 0}`,
-          'Daemon=0',
-          '',
-          '[Info]',
-          `RXFrequency=${info.RXFrequency || '430000000'}`,
-          `TXFrequency=${info.TXFrequency || '430000000'}`,
-          `Power=${info.Power || '1'}`,
-          `Latitude=${info.Latitude || '0.0'}`,
-          `Longitude=${info.Longitude || '0.0'}`,
-          `Height=${info.Height || '0'}`,
-          `Name=${info.Name || ''}`,
-          `Description=${info.Description || ''}`,
-          '',
-          '[Log]',
-          '# Logging levels, 0=No logging',
-          'DisplayLevel=1',
-          'MQTTLevel=1',
-          '',
-          '[MQTT]',
-          'Address=127.0.0.1',
-          'Port=1883',
-          'Keepalive=60',
-          'Auth=0',
-          'Name=dgid-gateway',
-        ];
-        for (const r of cleanRoutes) {
-          lines.push('', `[DGId=${r.dgId}]`);
-          if (r.comment) lines.push(`# ${r.comment}`);
-          lines.push(
-            `Type=${r.type}`,
-            `Static=${r.static ? 1 : 0}`,
-            `Address=${r.address}`,
-            `Port=${r.port}`,
-            `Local=${r.local}`,
-            `RFHangTime=${r.rfHangTime}`,
-            `NetHangTime=${r.netHangTime}`,
-            `Debug=${r.debug ? 1 : 0}`,
+        // Persist per-DG-ID bridge configs & generate INI files
+        const existingInstances = loadDgidInstances(cfgDir);
+        const stationMeta = readStationMeta(cfgDir);
+        const savedInstances: Record<number, StoredBridgeInstance> = {};
+        const usedOut = new Set<number>();
+
+        for (const route of cleanRoutes) {
+          if (!DGID_BRIDGE_TYPES.has(route.type)) continue;
+          const rawBridge = rawByDgId.get(route.dgId)?.bridgeConfig as Record<string, unknown> | undefined;
+          const [poolLo, poolHi] = OUTBOUND_POOLS[route.type];
+          let fallbackOut = poolLo;
+          for (let p = poolLo; p <= poolHi; p += 1) {
+            if (!usedOut.has(p)) {
+              fallbackOut = p;
+              break;
+            }
+          }
+          const inst = sanitizeBridgeInstance(
+            route.dgId,
+            route.type,
+            rawBridge,
+            existingInstances[route.dgId],
+            stationMeta,
+            fallbackOut,
           );
+          usedOut.add(inst.outboundLocalPort);
+          savedInstances[route.dgId] = inst;
         }
-        fs.writeFileSync(existing.iniPath, `${lines.join('\n')}\n`, 'utf-8');
+        saveDgidInstances(cfgDir, savedInstances);
+        generateBridgeIniFiles(cfgDir, cleanRoutes, savedInstances);
       }
 
       res.json({
         ok: true,
-        message: 'Saved YSFParrot and DGIdGateway settings.',
+        message: 'Saved DGIdGateway routes, YSFParrot port, and per-channel bridge INI files.',
         data: await buildYsfServicesPayload(),
       });
     } catch (err) {
@@ -3626,6 +3749,212 @@ async function startServer() {
         ? `Switched to DGIdGateway front-end (DG-ID 0 → YSFGateway on UDP ${ysfLocal}/${ysfRpt}).`
         : 'Switched to direct YSFGateway mode (MMDVMHost ↔ YSFGateway on UDP 3200/4200).';
     res.json({ ok: true, message, data: await buildYsfServicesPayload() });
+  });
+
+  app.post('/api/ysf-services/broker/allocate', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const routeType = String(body.type || '').trim();
+      if (!ALLOWED_DGID_TYPES.has(routeType)) {
+        res.status(400).json({ detail: `Unsupported route type '${routeType}'.` });
+        return;
+      }
+      const preferredDgId = body.preferredDgId !== undefined && body.preferredDgId !== null ? Number(body.preferredDgId) : null;
+      const targetTg = body.targetTg !== undefined && body.targetTg !== null ? Number(body.targetTg) : null;
+
+      const cfgDir = path.dirname(MMDVM_INI_PATH);
+      const dgidCfg = readDgidConfig();
+      const parrotPort = readYsfParrotPort();
+      const ysfPath = path.join(cfgDir, 'YSFGateway.ini');
+      const ysfSec = fs.existsSync(ysfPath) ? parseIniToSections(fs.readFileSync(ysfPath, 'utf-8')) : {};
+      const ysfLocalPort = Number.parseInt(ysfSec.General?.LocalPort || '4200', 10) || 4200;
+      const routingMode = mockYsfServices.dgidgateway || ysfLocalPort !== 4200 ? 'dgidgateway' : 'ysfgateway';
+      const instances = loadDgidInstances(cfgDir);
+      const stationMeta = readStationMeta(cfgDir);
+
+      let routesForScan: DgidRouteRecord[] = dgidCfg.routes;
+      if (Array.isArray(body.draftRoutes)) {
+        routesForScan = [];
+        for (const item of body.draftRoutes) {
+          if (!item || typeof item !== 'object') continue;
+          const dg = Number(item.dgId);
+          if (!Number.isInteger(dg) || dg < 0 || dg > 99) continue;
+          const rType = String(item.type || 'YSF');
+          routesForScan.push({
+            dgId: dg,
+            type: rType,
+            static: Boolean(item.static),
+            address: String(item.address || '127.0.0.1'),
+            port: Number(item.port) || 42000,
+            local: Number(item.local) || 42030,
+            rfHangTime: Number(item.rfHangTime) || 120,
+            netHangTime: Number(item.netHangTime) || 60,
+            debug: Boolean(item.debug),
+            comment: String(item.comment || ''),
+          });
+          if (item.bridgeConfig && typeof item.bridgeConfig === 'object' && DGID_BRIDGE_TYPES.has(rType)) {
+            const bc = item.bridgeConfig as Record<string, unknown>;
+            try {
+              instances[dg] = sanitizeBridgeInstance(
+                dg,
+                rType,
+                bc,
+                instances[dg],
+                stationMeta,
+                Number(bc.outboundLocalPort) || OUTBOUND_POOLS[rType][0],
+              );
+            } catch {
+              // ignore invalid draft field
+            }
+          }
+        }
+      }
+
+      const allocated = allocateRouteResources(
+        cfgDir,
+        routesForScan,
+        instances,
+        parrotPort,
+        routingMode,
+        routeType,
+        preferredDgId,
+        targetTg,
+      );
+      const bridgePub = allocated.bridgeConfig
+        ? publicBridgePayload(allocated.route, allocated.bridgeConfig, cfgDir, stationMeta, false, 'STOPPED')
+        : null;
+      res.json({ ok: true, route: { ...allocated.route, bridgeConfig: bridgePub } });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to allocate DG-ID route.' });
+    }
+  });
+
+  app.post('/api/ysf-services/broker/rebalance', async (_req: Request, res: Response) => {
+    try {
+      const cfgDir = path.dirname(MMDVM_INI_PATH);
+      const existing = readDgidConfig();
+      const parrotPort = readYsfParrotPort();
+      const instances = loadDgidInstances(cfgDir);
+
+      const { routes: newRoutes, instances: newInstances, changes } = rebalanceAllRoutes(
+        cfgDir,
+        existing.routes,
+        instances,
+        parrotPort,
+      );
+
+      writeDgidIniFromRoutes(existing, existing.rfHangTime, existing.netHangTime, existing.bleep, existing.debug, newRoutes);
+      saveDgidInstances(cfgDir, newInstances);
+      generateBridgeIniFiles(cfgDir, newRoutes, newInstances);
+
+      const ysfPath = path.join(cfgDir, 'YSFGateway.ini');
+      const ysfSec = fs.existsSync(ysfPath) ? parseIniToSections(fs.readFileSync(ysfPath, 'utf-8')) : {};
+      const ysfLocalPort = Number.parseInt(ysfSec.General?.LocalPort || '4200', 10) || 4200;
+      if ((mockYsfServices.dgidgateway || ysfLocalPort !== 4200) && fs.existsSync(ysfPath)) {
+        const gwRoute = newRoutes.find((r) => r.dgId === 0 && r.type === 'Gateway');
+        const chainLocal = gwRoute ? gwRoute.port : 42025;
+        const chainRpt = gwRoute ? gwRoute.local : 42026;
+        patchIniFilePreservingComments(ysfPath, {
+          General: {
+            RptAddress: '127.0.0.1',
+            RptPort: String(chainRpt),
+            LocalAddress: '127.0.0.1',
+            LocalPort: String(chainLocal),
+          },
+        });
+      }
+
+      const message =
+        changes.length > 0
+          ? `Port Broker resolved ${changes.length} conflict(s) and regenerated bridge INI files.`
+          : 'All UDP ports, BrandMeister SSIDs, and divergent frequencies are already collision-free.';
+      res.json({ ok: true, changes, message, data: await buildYsfServicesPayload() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to rebalance DG-ID ports.' });
+    }
+  });
+
+  app.post('/api/ysf-services/broker/disable-global-crossmodes', async (_req: Request, res: Response) => {
+    try {
+      const cfgDir = path.dirname(MMDVM_INI_PATH);
+      const conflicts = readGlobalCrossModeConflicts(cfgDir);
+      const disabled = conflicts.map((c) => c.section);
+      if (disabled.length > 0 && fs.existsSync(CROSSMODE_INI_PATH)) {
+        const updates: Record<string, Record<string, string>> = {};
+        for (const sec of disabled) {
+          updates[sec] = { Enable: '0' };
+        }
+        patchIniFilePreservingComments(CROSSMODE_INI_PATH, updates);
+      }
+      if (MOCK_MODE) {
+        for (const sec of disabled) {
+          const key = sec.toLowerCase() as CrossModeBridgeId;
+          if (key in mockBridgeRunning) mockBridgeRunning[key] = false;
+        }
+      } else {
+        for (const sec of disabled) {
+          try {
+            await runSystemctlControl('stop', `${sec.toLowerCase()}.service`);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      const message =
+        disabled.length > 0
+          ? `Disabled global CrossMode.ini bridge(s): ${disabled.join(', ')}.`
+          : 'All global CrossMode.ini YSF bridges are already disabled.';
+      res.json({ ok: true, disabled, message, data: await buildYsfServicesPayload() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to disable global cross-modes.' });
+    }
+  });
+
+  app.post('/api/ysf-services/instances/:dgId/:action', async (req: Request, res: Response) => {
+    const dgId = Number.parseInt(String(req.params.dgId || ''), 10);
+    const action = String(req.params.action || '').toLowerCase();
+    if (!Number.isInteger(dgId) || dgId < 0 || dgId > 99) {
+      res.status(400).json({ detail: 'DG-ID must be between 0 and 99.' });
+      return;
+    }
+    if (!ALLOWED_ACTIONS.has(action)) {
+      res.status(400).json({ detail: 'Unsupported action.' });
+      return;
+    }
+
+    const cfgDir = path.dirname(MMDVM_INI_PATH);
+    const dgidCfg = readDgidConfig();
+    const route = dgidCfg.routes.find((r) => r.dgId === dgId);
+    if (!route || !DGID_BRIDGE_TYPES.has(route.type)) {
+      res.status(404).json({
+        detail: `DG-ID ${dgId} is not saved as a managed YSF2DMR/YSF2P25/YSF2NXDN bridge route yet. Save changes first.`,
+      });
+      return;
+    }
+
+    const unit = bridgeServiceUnit(route.type, dgId);
+    if (!unit || !isAllowedSystemdUnit(unit)) {
+      res.status(400).json({ detail: 'Unsupported bridge service unit.' });
+      return;
+    }
+
+    const instances = loadDgidInstances(cfgDir);
+    const stationMeta = readStationMeta(cfgDir);
+    if (!instances[dgId]) {
+      instances[dgId] = sanitizeBridgeInstance(dgId, route.type, null, undefined, stationMeta, OUTBOUND_POOLS[route.type][0] + dgId);
+      saveDgidInstances(cfgDir, instances);
+    }
+    generateBridgeIniFiles(cfgDir, dgidCfg.routes, instances);
+
+    if (MOCK_MODE) {
+      mockDgidInstances[unit] = action === 'start' || action === 'restart';
+      const ts = new Date().toISOString().replace('T', ' ').slice(0, 23);
+      appendLogLineAndBroadcast(`I: ${ts} systemctl ${action} ${unit}: ok (MOCK_MODE)`);
+    } else {
+      await runSystemctlControl(action as 'start' | 'stop' | 'restart', unit);
+    }
+
+    res.json({ ok: true, unit, message: `${unit} ${action} completed.`, data: await buildYsfServicesPayload() });
   });
 
   app.post('/api/ysf-services/:service/:action', async (req: Request, res: Response) => {

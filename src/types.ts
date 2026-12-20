@@ -2,9 +2,9 @@ export type ModeGroup = 'DMR' | 'YSF' | 'D-Star' | 'P25' | 'NXDN';
 
 export type DigitalModeId = 'dmr' | 'ysf' | 'dstar' | 'p25' | 'nxdn';
 
-export type SetupSubTab = 'config' | 'ysfservices' | 'logs' | 'install';
+export type SetupSubTab = 'config' | 'logs' | 'install';
 
-export type NavTab = 'live' | 'crossmode' | 'beacon' | 'fleet' | SetupSubTab;
+export type NavTab = 'live' | 'dgid' | 'crossmode' | 'beacon' | 'fleet' | SetupSubTab;
 
 export interface ModeConnectionState {
   mode: DigitalModeId;
@@ -437,11 +437,43 @@ export interface FleetStatusResponse {
 }
 
 // ---------------------------------------------------------------------------
-// YSFParrot & DGIdGateway Services Types
+// YSFParrot, DGIdGateway & Central UDP Port Broker Types
 // ---------------------------------------------------------------------------
 export type YsfRoutingMode = 'ysfgateway' | 'dgidgateway';
 
-export type DgidRouteType = 'Gateway' | 'Parrot' | 'YSF' | 'FCS' | 'IMRS';
+export type DgidRouteType =
+  | 'Gateway'
+  | 'Parrot'
+  | 'YSF'
+  | 'FCS'
+  | 'IMRS'
+  | 'YSF2DMR'
+  | 'YSF2P25'
+  | 'YSF2NXDN';
+
+export interface DgidBridgeConfig {
+  dgId: number;
+  type: 'YSF2DMR' | 'YSF2P25' | 'YSF2NXDN';
+  targetTg: number;
+  startupPc: number;
+  slot: number;
+  dmrIdWithSsid: number;
+  divergentFreqHz: number;
+  remoteAddress: string;
+  remotePort: number;
+  outboundLocalPort: number;
+  hasPassword: boolean;
+  enableWiresX: boolean;
+  tgUnlink: number;
+  iniPath: string;
+  serviceUnit: string;
+  serviceRunning: boolean;
+  serviceState: string;
+  generatedIni: string;
+  /** Client-only transient fields for password updates (never returned by backend) */
+  password?: string;
+  clearPassword?: boolean;
+}
 
 export interface DgidRoute {
   dgId: number;
@@ -454,6 +486,53 @@ export interface DgidRoute {
   netHangTime: number;
   debug: boolean;
   comment: string;
+  bridgeConfig?: DgidBridgeConfig | null;
+}
+
+export interface PortLedgerEntry {
+  port: number;
+  protocol: 'UDP';
+  service: string;
+  category: string;
+  key: string;
+  direction: 'bind' | 'peer';
+  dgId: number | null;
+  pairWith: number | null;
+  detail: string;
+  active: boolean;
+}
+
+export interface PortBrokerCollision {
+  id: string;
+  severity: 'critical' | 'warning';
+  kind: string;
+  port?: number | null;
+  dgIds: number[];
+  services: string[];
+  message: string;
+  fixHint: string;
+}
+
+export interface PortBrokerPool {
+  name: string;
+  start: number;
+  end: number;
+  used: number;
+  total: number;
+}
+
+export interface PortBrokerSummary {
+  ledger: PortLedgerEntry[];
+  collisions: PortBrokerCollision[];
+  collisionCount: number;
+  criticalCount: number;
+  ycsOptions: string;
+  globalCrossModeConflicts: Array<{
+    section: string;
+    localPort: number;
+    reason: string;
+  }>;
+  pools: PortBrokerPool[];
 }
 
 export interface YsfServicesResponse {
@@ -493,6 +572,14 @@ export interface YsfServicesResponse {
     routes: DgidRoute[];
     rawIni: string;
   };
+  binaries: {
+    ysfParrot: boolean;
+    dgIdGateway: boolean;
+    ysf2dmr: boolean;
+    ysf2p25: boolean;
+    ysf2nxdn: boolean;
+  };
+  portBroker: PortBrokerSummary;
   mockMode: boolean;
 }
 

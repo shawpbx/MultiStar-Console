@@ -1,0 +1,18 @@
+[Unit]
+Description=MultiStarConsole YSF2DMR Cross-Mode Bridge (DG-ID %i)
+After=network-online.target dgidgateway.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+WorkingDirectory=/var/log/mmdvm
+ExecStart=/usr/local/bin/YSF2DMR /etc/mmdvmhost/dgid/ysf2dmr-dgid%i.ini
+StandardOutput=append:/var/log/mmdvm/ysf2dmr-dgid%i-stdout.log
+StandardError=append:/var/log/mmdvm/ysf2dmr-dgid%i-stderr.log
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

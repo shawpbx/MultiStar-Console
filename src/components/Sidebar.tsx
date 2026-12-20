@@ -41,8 +41,9 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
-const PRIMARY_NAV_ITEMS: Array<{ id: 'live' | 'crossmode' | 'beacon' | 'fleet'; label: string; icon: typeof Activity }> = [
+const PRIMARY_NAV_ITEMS: Array<{ id: 'live' | 'dgid' | 'crossmode' | 'beacon' | 'fleet'; label: string; icon: typeof Activity }> = [
   { id: 'live', label: 'Live Activity', icon: Activity },
+  { id: 'dgid', label: 'DG-ID', icon: GitBranch },
   { id: 'crossmode', label: 'Cross-Mode', icon: ArrowLeftRight },
   { id: 'beacon', label: 'LAN Beacon', icon: Radio },
   { id: 'fleet', label: 'Fleet Control', icon: Network },
@@ -50,13 +51,12 @@ const PRIMARY_NAV_ITEMS: Array<{ id: 'live' | 'crossmode' | 'beacon' | 'fleet'; 
 
 const SETUP_NAV_ITEMS: Array<{ id: SetupSubTab; label: string; icon: typeof Sliders }> = [
   { id: 'config', label: 'Configuration', icon: Sliders },
-  { id: 'ysfservices', label: 'YSF Services', icon: GitBranch },
   { id: 'logs', label: 'Raw Log', icon: Terminal },
   { id: 'install', label: 'Install & System', icon: FileCode2 },
 ];
 
 function isSetupTab(tab: NavTab): tab is SetupSubTab {
-  return tab === 'config' || tab === 'ysfservices' || tab === 'logs' || tab === 'install';
+  return tab === 'config' || tab === 'logs' || tab === 'install';
 }
 
 function formatUptime(seconds?: number): string {

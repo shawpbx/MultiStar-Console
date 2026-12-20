@@ -43,7 +43,23 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.lan_beacon import PythonLanBeaconService
 from backend.mmdvm_parser import HeardEntry, parse_mmdvm_line
+from backend.port_broker import (
+    OUTBOUND_POOLS,
+    _read_station_meta,
+    allocate_route_resources,
+    bridge_service_unit,
+    build_port_broker_summary,
+    disable_conflicting_global_crossmodes,
+    generate_bridge_ini_files,
+    load_dgid_instances,
+    public_bridge_payload,
+    rebalance_all_routes,
+    sanitize_bridge_instance,
+    save_dgid_instances,
+)
 from backend.ysf_services import (
+    ALLOWED_DGID_TYPES,
+    DGID_BRIDGE_TYPES,
     apply_ysf_routing_mode,
     detect_ysf_routing_mode,
     read_dgid_gateway_config,
@@ -89,6 +105,12 @@ ALLOWED_SYSTEMD_UNITS = {
     "ysf2nxdn.service",
     "dmr2nxdn.service",
 }
+DGID_TEMPLATE_UNIT_RE = re.compile(r"^multistar-ysf2(dmr|p25|nxdn)@[0-9]{2}\.service$")
+
+
+def _is_allowed_systemd_unit(unit: str) -> bool:
+    return unit in ALLOWED_SYSTEMD_UNITS or bool(DGID_TEMPLATE_UNIT_RE.match(unit))
+
 
 if MMDVM_SERVICE not in ALLOWED_SYSTEMD_UNITS:
     raise ValueError(f"Unsupported MMDVM_SERVICE unit: {MMDVM_SERVICE}")
@@ -102,11 +124,15 @@ INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("systemd/ysfgateway.service", "ini", "systemd/ysfgateway.service"),
     ("systemd/ysfparrot.service", "ini", "systemd/ysfparrot.service"),
     ("systemd/dgidgateway.service", "ini", "systemd/dgidgateway.service"),
+    ("systemd/multistar-ysf2dmr@.service", "ini", "systemd/multistar-ysf2dmr@.service"),
+    ("systemd/multistar-ysf2p25@.service", "ini", "systemd/multistar-ysf2p25@.service"),
+    ("systemd/multistar-ysf2nxdn@.service", "ini", "systemd/multistar-ysf2nxdn@.service"),
     ("systemd/p25gateway.service", "ini", "systemd/p25gateway.service"),
     ("systemd/nxdngateway.service", "ini", "systemd/nxdngateway.service"),
     ("systemd/radio-beacon.service", "ini", "systemd/radio-beacon.service"),
     ("backend/lan_beacon.py", "python", "backend/lan_beacon.py"),
     ("backend/ysf_services.py", "python", "backend/ysf_services.py"),
+    ("backend/port_broker.py", "python", "backend/port_broker.py"),
     ("beacon/beaconDaemon.ts", "typescript", "beacon/beaconDaemon.ts"),
     ("beacon/configParser.ts", "typescript", "beacon/configParser.ts"),
     ("beacon/conflictEngine.ts", "typescript", "beacon/conflictEngine.ts"),
@@ -166,6 +192,7 @@ class RuntimeState:
             "ysfparrot": True,
             "dgidgateway": False,
         }
+        self.mock_dgid_instances: dict[str, bool] = {}
         self.connection_updated_at: dict[str, Optional[str]] = {m: None for m in ALLOWED_DIGITAL_MODES}
 
 
@@ -695,7 +722,7 @@ def _resolve_systemctl_bin() -> str:
 
 
 def _query_systemd_unit(unit: str) -> tuple[bool, str, Optional[int], str]:
-    if unit not in ALLOWED_SYSTEMD_UNITS:
+    if not _is_allowed_systemd_unit(unit):
         raise HTTPException(status_code=400, detail="Unsupported systemd unit")
 
     systemctl_bin = _resolve_systemctl_bin()
@@ -746,7 +773,7 @@ def _query_systemd_unit(unit: str) -> tuple[bool, str, Optional[int], str]:
 def _run_systemctl_control(action: Literal["start", "stop", "restart"], unit: str) -> str:
     if action not in ALLOWED_ACTIONS:
         raise HTTPException(status_code=400, detail="Unsupported service action")
-    if unit not in ALLOWED_SYSTEMD_UNITS:
+    if not _is_allowed_systemd_unit(unit):
         raise HTTPException(status_code=400, detail="Unsupported systemd unit")
 
     systemctl_bin = _resolve_systemctl_bin()
@@ -3004,11 +3031,24 @@ def _query_ysf_service_state(service_key: str) -> tuple[bool, str]:
         return False, "UNAVAILABLE"
 
 
+def _query_dgid_instance_state(unit: str) -> tuple[bool, str]:
+    if MOCK_MODE:
+        running = bool(state.mock_dgid_instances.get(unit, False))
+        return running, ("RUNNING" if running else "STOPPED")
+    try:
+        running, label, _, _ = _query_systemd_unit(unit)
+        return running, label
+    except (FileNotFoundError, HTTPException):
+        return False, "UNAVAILABLE"
+
+
 def _build_ysf_services_payload() -> dict[str, Any]:
     cfg_dir = MMDVM_INI_PATH.parent
     dgid_cfg = read_dgid_gateway_config(cfg_dir)
     ysf_ports = read_ysfgateway_ports(cfg_dir)
     parrot_port = read_ysf_parrot_port(cfg_dir)
+    instances = load_dgid_instances(cfg_dir)
+    station_meta = _read_station_meta(cfg_dir)
 
     gw_running, gw_state = _query_ysf_service_state("ysfgateway")
     parrot_running, parrot_state = _query_ysf_service_state("ysfparrot")
@@ -3017,6 +3057,42 @@ def _build_ysf_services_payload() -> dict[str, Any]:
     routing_mode = detect_ysf_routing_mode(cfg_dir, dgid_running)
     parrot_bin = True if MOCK_MODE else os.access("/usr/local/bin/YSFParrot", os.X_OK)
     dgid_bin = True if MOCK_MODE else os.access("/usr/local/bin/DGIdGateway", os.X_OK)
+    ysf2dmr_bin = True if MOCK_MODE else os.access("/usr/local/bin/YSF2DMR", os.X_OK)
+    ysf2p25_bin = True if MOCK_MODE else os.access("/usr/local/bin/YSF2P25", os.X_OK)
+    ysf2nxdn_bin = True if MOCK_MODE else os.access("/usr/local/bin/YSF2NXDN", os.X_OK)
+
+    enriched_routes: list[dict[str, Any]] = []
+    for route in dgid_cfg["routes"]:
+        r_copy = dict(route)
+        dg_id = int(route["dgId"])
+        r_type = str(route["type"])
+        if r_type in DGID_BRIDGE_TYPES:
+            inst = instances.get(dg_id)
+            if not inst:
+                pool_lo = OUTBOUND_POOLS[r_type][0]
+                inst = sanitize_bridge_instance(dg_id, r_type, None, None, station_meta, pool_lo + dg_id)
+                instances[dg_id] = inst
+            unit = bridge_service_unit(r_type, dg_id) or ""
+            inst_running, inst_state = _query_dgid_instance_state(unit) if unit else (False, "STOPPED")
+            r_copy["bridgeConfig"] = public_bridge_payload(
+                route,
+                inst,
+                cfg_dir,
+                station_meta,
+                service_running=inst_running,
+                service_state=inst_state,
+            )
+        else:
+            r_copy["bridgeConfig"] = None
+        enriched_routes.append(r_copy)
+
+    port_broker = build_port_broker_summary(
+        cfg_dir,
+        dgid_cfg["routes"],
+        instances,
+        parrot_port,
+        routing_mode,
+    )
 
     return {
         "routingMode": routing_mode,
@@ -3037,11 +3113,20 @@ def _build_ysf_services_payload() -> dict[str, Any]:
         },
         "dgIdGateway": {
             **dgid_cfg,
+            "routes": enriched_routes,
             "service": "dgidgateway.service",
             "running": dgid_running,
             "state": dgid_state,
             "binaryInstalled": dgid_bin,
         },
+        "binaries": {
+            "ysfParrot": parrot_bin,
+            "dgIdGateway": dgid_bin,
+            "ysf2dmr": ysf2dmr_bin,
+            "ysf2p25": ysf2p25_bin,
+            "ysf2nxdn": ysf2nxdn_bin,
+        },
+        "portBroker": port_broker,
         "mockMode": MOCK_MODE,
     }
 
@@ -3060,6 +3145,9 @@ async def api_update_ysf_services_config(request: Request):
     cfg_dir = MMDVM_INI_PATH.parent
     parrot_port = body.get("parrotPort")
     restart_services = bool(body.get("restartServices", True))
+    existing_instances = load_dgid_instances(cfg_dir)
+    station_meta = _read_station_meta(cfg_dir)
+    saved_instances: dict[int, dict[str, Any]] = {}
 
     try:
         if parrot_port is not None:
@@ -3067,16 +3155,49 @@ async def api_update_ysf_services_config(request: Request):
 
         dgid_payload = body.get("dgIdGateway")
         if isinstance(dgid_payload, dict):
-            # Keep local Parrot route in sync if the operator changed parrotPort
-            if parrot_port is not None and isinstance(dgid_payload.get("routes"), list):
-                for route in dgid_payload["routes"]:
+            raw_routes = dgid_payload.get("routes")
+            if isinstance(raw_routes, list):
+                for route in raw_routes:
+                    if not isinstance(route, dict):
+                        continue
                     if (
-                        isinstance(route, dict)
+                        parrot_port is not None
                         and route.get("type") == "Parrot"
                         and str(route.get("address", "")).strip() in {"127.0.0.1", "localhost"}
                     ):
                         route["port"] = int(parrot_port)
-            write_dgid_gateway_config(cfg_dir, dgid_payload)
+
+            saved_dgid = write_dgid_gateway_config(cfg_dir, dgid_payload)
+
+            # Extract & validate per-DG-ID bridge configs from the submitted routes
+            raw_by_dgid: dict[int, dict[str, Any]] = {}
+            if isinstance(raw_routes, list):
+                for item in raw_routes:
+                    if isinstance(item, dict) and isinstance(item.get("dgId"), int):
+                        raw_by_dgid[int(item["dgId"])] = item
+
+            used_outbound: set[int] = set()
+            for route in saved_dgid["routes"]:
+                dg_id = int(route["dgId"])
+                r_type = str(route["type"])
+                if r_type not in DGID_BRIDGE_TYPES:
+                    continue
+                raw_bridge = (raw_by_dgid.get(dg_id) or {}).get("bridgeConfig")
+                pool_lo, pool_hi = OUTBOUND_POOLS[r_type]
+                fallback_out = next((p for p in range(pool_lo, pool_hi + 1) if p not in used_outbound), pool_lo)
+                inst = sanitize_bridge_instance(
+                    dg_id,
+                    r_type,
+                    raw_bridge if isinstance(raw_bridge, dict) else None,
+                    existing_instances.get(dg_id),
+                    station_meta,
+                    fallback_out,
+                )
+                used_outbound.add(int(inst["outboundLocalPort"]))
+                saved_instances[dg_id] = inst
+
+            save_dgid_instances(cfg_dir, saved_instances)
+            generate_bridge_ini_files(cfg_dir, saved_dgid["routes"], saved_instances)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3091,10 +3212,16 @@ async def api_update_ysf_services_config(request: Request):
             running, _ = _query_ysf_service_state(key)
             if running:
                 _restart_unit_if_available(unit)
+        for dg_id, inst in saved_instances.items():
+            unit = bridge_service_unit(str(inst["type"]), dg_id)
+            if unit:
+                running, _ = _query_dgid_instance_state(unit)
+                if running:
+                    _restart_unit_if_available(unit)
 
     return {
         "ok": True,
-        "message": "Saved YSFParrot and DGIdGateway settings.",
+        "message": "Saved DGIdGateway routes, YSFParrot port, and per-channel bridge INI files.",
         "data": _build_ysf_services_payload(),
     }
 
@@ -3138,6 +3265,211 @@ async def api_set_ysf_routing_mode(request: Request):
         else "Switched to direct YSFGateway mode (MMDVMHost ↔ YSFGateway on UDP 3200/4200)."
     )
     return {"ok": True, "message": msg, "data": _build_ysf_services_payload()}
+
+
+@app.post("/api/ysf-services/broker/allocate")
+async def api_broker_allocate(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+
+    route_type = str(body.get("type") or "").strip()
+    if route_type not in ALLOWED_DGID_TYPES:
+        raise HTTPException(status_code=400, detail=f"Unsupported route type '{route_type}'.")
+
+    preferred_dgid = body.get("preferredDgId")
+    if preferred_dgid is not None and (isinstance(preferred_dgid, bool) or not isinstance(preferred_dgid, int)):
+        raise HTTPException(status_code=400, detail="preferredDgId must be an integer 0-99.")
+
+    target_tg = body.get("targetTg")
+    if target_tg is not None and (isinstance(target_tg, bool) or not isinstance(target_tg, int)):
+        raise HTTPException(status_code=400, detail="targetTg must be an integer.")
+
+    cfg_dir = MMDVM_INI_PATH.parent
+    dgid_cfg = read_dgid_gateway_config(cfg_dir)
+    parrot_port = read_ysf_parrot_port(cfg_dir)
+    dgid_running, _ = _query_ysf_service_state("dgidgateway")
+    routing_mode = detect_ysf_routing_mode(cfg_dir, dgid_running)
+    instances = load_dgid_instances(cfg_dir)
+    station_meta = _read_station_meta(cfg_dir)
+
+    # Allow caller to pass unsaved draft routes so sequential "+ Add" clicks never collide
+    draft_routes = body.get("draftRoutes")
+    routes_for_scan = dgid_cfg["routes"]
+    if isinstance(draft_routes, list):
+        routes_for_scan = []
+        for item in draft_routes:
+            if not isinstance(item, dict):
+                continue
+            try:
+                dg = int(item["dgId"])
+                routes_for_scan.append(
+                    {
+                        "dgId": dg,
+                        "type": str(item.get("type") or "YSF"),
+                        "static": bool(item.get("static", False)),
+                        "address": str(item.get("address") or "127.0.0.1"),
+                        "port": int(item.get("port", 42000)),
+                        "local": int(item.get("local", 42030)),
+                        "rfHangTime": int(item.get("rfHangTime", 120)),
+                        "netHangTime": int(item.get("netHangTime", 60)),
+                        "debug": bool(item.get("debug", False)),
+                        "comment": str(item.get("comment") or ""),
+                    }
+                )
+                if isinstance(item.get("bridgeConfig"), dict) and str(item.get("type")) in DGID_BRIDGE_TYPES:
+                    bc = item["bridgeConfig"]
+                    instances[dg] = sanitize_bridge_instance(
+                        dg,
+                        str(item["type"]),
+                        bc,
+                        instances.get(dg),
+                        station_meta,
+                        int(bc.get("outboundLocalPort") or OUTBOUND_POOLS[str(item["type"])][0]),
+                    )
+            except (KeyError, ValueError, TypeError):
+                continue
+
+    try:
+        allocated = allocate_route_resources(
+            cfg_dir,
+            routes_for_scan,
+            instances,
+            parrot_port,
+            routing_mode,
+            route_type,
+            preferred_dgid=preferred_dgid,
+            target_tg=target_tg,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    route_out = allocated["route"]
+    bridge_raw = allocated["bridgeConfig"]
+    bridge_pub = (
+        public_bridge_payload(route_out, bridge_raw, cfg_dir, station_meta, service_running=False, service_state="STOPPED")
+        if bridge_raw
+        else None
+    )
+    return {"ok": True, "route": {**route_out, "bridgeConfig": bridge_pub}}
+
+
+@app.post("/api/ysf-services/broker/rebalance")
+async def api_broker_rebalance(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    cfg_dir = MMDVM_INI_PATH.parent
+    dgid_cfg = read_dgid_gateway_config(cfg_dir)
+    parrot_port = read_ysf_parrot_port(cfg_dir)
+    instances = load_dgid_instances(cfg_dir)
+
+    new_routes, new_instances, changes = rebalance_all_routes(cfg_dir, dgid_cfg["routes"], instances, parrot_port)
+
+    write_dgid_gateway_config(
+        cfg_dir,
+        {
+            "rfHangTime": dgid_cfg["rfHangTime"],
+            "netHangTime": dgid_cfg["netHangTime"],
+            "bleep": dgid_cfg["bleep"],
+            "debug": dgid_cfg["debug"],
+            "routes": new_routes,
+        },
+    )
+    save_dgid_instances(cfg_dir, new_instances)
+    generate_bridge_ini_files(cfg_dir, new_routes, new_instances)
+
+    dgid_running, _ = _query_ysf_service_state("dgidgateway")
+    if detect_ysf_routing_mode(cfg_dir, dgid_running) == "dgidgateway":
+        apply_ysf_routing_mode(cfg_dir, "dgidgateway")
+
+    msg = (
+        f"Port Broker resolved {len(changes)} conflict(s) and regenerated bridge INI files."
+        if changes
+        else "All UDP ports, BrandMeister SSIDs, and divergent frequencies are already collision-free."
+    )
+    return {"ok": True, "changes": changes, "message": msg, "data": _build_ysf_services_payload()}
+
+
+@app.post("/api/ysf-services/broker/disable-global-crossmodes")
+async def api_broker_disable_global_crossmodes():
+    cfg_dir = MMDVM_INI_PATH.parent
+    disabled = disable_conflicting_global_crossmodes(cfg_dir)
+    if MOCK_MODE:
+        for sec in disabled:
+            key = sec.lower()
+            if key in state.mock_bridges:
+                state.mock_bridges[key] = False
+    else:
+        for sec in disabled:
+            unit = f"{sec.lower()}.service"
+            try:
+                _run_systemctl_control("stop", unit)
+            except Exception:
+                pass
+
+    msg = (
+        f"Disabled global CrossMode.ini bridge(s): {', '.join(disabled)}."
+        if disabled
+        else "All global CrossMode.ini YSF bridges are already disabled."
+    )
+    return {"ok": True, "disabled": disabled, "message": msg, "data": _build_ysf_services_payload()}
+
+
+@app.post("/api/ysf-services/instances/{dg_id}/{action}")
+async def api_control_dgid_instance(dg_id: int, action: str):
+    act = action.strip().lower()
+    if dg_id < 0 or dg_id > 99:
+        raise HTTPException(status_code=400, detail="DG-ID must be between 0 and 99.")
+    if act not in ALLOWED_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported action.")
+
+    cfg_dir = MMDVM_INI_PATH.parent
+    dgid_cfg = read_dgid_gateway_config(cfg_dir)
+    route = next((r for r in dgid_cfg["routes"] if int(r["dgId"]) == dg_id), None)
+    if not route or str(route.get("type")) not in DGID_BRIDGE_TYPES:
+        raise HTTPException(
+            status_code=404,
+            detail=f"DG-ID {dg_id} is not saved as a managed YSF2DMR/YSF2P25/YSF2NXDN bridge route yet. Save changes first.",
+        )
+
+    route_type = str(route["type"])
+    unit = bridge_service_unit(route_type, dg_id)
+    if not unit or not _is_allowed_systemd_unit(unit):
+        raise HTTPException(status_code=400, detail="Unsupported bridge service unit.")
+
+    instances = load_dgid_instances(cfg_dir)
+    station_meta = _read_station_meta(cfg_dir)
+    if dg_id not in instances:
+        instances[dg_id] = sanitize_bridge_instance(
+            dg_id, route_type, None, None, station_meta, OUTBOUND_POOLS[route_type][0] + dg_id
+        )
+        save_dgid_instances(cfg_dir, instances)
+    generate_bridge_ini_files(cfg_dir, dgid_cfg["routes"], instances)
+
+    if MOCK_MODE:
+        state.mock_dgid_instances[unit] = act in {"start", "restart"}
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
+        append_log_line(f"I: {ts} systemctl {act} {unit}: ok (MOCK_MODE)")
+    else:
+        binary_path = f"/usr/local/bin/{route_type}"
+        if act in {"start", "restart"} and not os.access(binary_path, os.X_OK):
+            raise HTTPException(
+                status_code=409,
+                detail=f"{route_type} binary is not installed at {binary_path}. Run GitHub Update or install.sh first.",
+            )
+        _run_systemctl_control(act, unit)  # type: ignore[arg-type]
+
+    return {
+        "ok": True,
+        "unit": unit,
+        "message": f"{unit} {act} completed.",
+        "data": _build_ysf_services_payload(),
+    }
 
 
 @app.post("/api/ysf-services/{service}/{action}")

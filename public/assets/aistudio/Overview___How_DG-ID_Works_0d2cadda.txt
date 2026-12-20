@@ -1,0 +1,280 @@
+Overview & How It Works
+Instead of running a single static YSF2DMR cross-mode bridge, DGIdGateway operates as a 100-channel local routing multiplexer:
+
+When you select DG-ID 10 on your Yaesu radio, DGIdGateway directs your C4FM audio over a local loopback port (42035) to a dedicated YSF2DMR instance tuned to TG 314483.
+
+When you dial DG-ID 11, it directs audio to port 42038 running a second YSF2DMR instance tuned to TG 93.
+
+When you dial DG-ID 99, audio loops to YSFParrot on port 42012 for a local voice echo test.
+
+Step 1: WPSD Web Dashboard Configuration
+Log into your WPSD dashboard, enter Admin -> Configuration, and set the following:
+
+1. Main Radio Modes
+YSF Mode: Enabled
+
+All other radio modes: Disabled (unless you run multi-mode)
+
+2. Radio Cross-Modes
+All Cross-Modes: Disabled
+(Crucial: Do NOT enable the global "YSF2DMR" cross-mode in the WPSD web UI. Enabling it will conflict with DGIdGateway’s internal port routing.)
+
+3. Yaesu System Fusion Configuration
+YSF Startup Host: None
+
+UPPERCASE Hostfiles: Enabled
+
+FCS Network: Enabled
+
+Enable DGIDGateway: Enabled
+
+YCS Network Options: 0;10;11;99;
+(This permits DG-IDs 0, 10, 11, and 99 through the gateway options filter.)
+
+Click Apply Changes.
+
+Step 2: Port Mapping & Socket Pairing Reference
+The internal loopback routing works as a handshake between DGIdGateway and each YSF2DMR daemon:
+
+DGIdGateway Port connects to YSF2DMR LocalPort
+
+DGIdGateway Local receives replies from YSF2DMR DstPort
+
+DG-ID Dial	Destination Type	Target Talkgroup / Service	DGIdGateway Port (TX out)	DGIdGateway Local (RX in)	YSF2DMR LocalPort	YSF2DMR DstPort	Configuration File
+10	YSF2DMR	TG 314483	42035	42036	42035	42036	/etc/ysf2dmr-314483.ini
+11	YSF2DMR	TG 93	42038	42037	42038	42037	/etc/ysf2dmr-93.ini
+99	Parrot	Audio Echo Loopback	42012	42013	N/A	N/A	Built-in YSFParrot
+Step 3: Configure /etc/dgidgateway
+SSH into your WPSD node (or use the web SSH terminal):
+
+codeBash  
+# If running a read-only filesystem, make it writable first:
+rpi-rw
+
+# Edit the DGIdGateway configuration:
+sudo nano /etc/dgidgateway
+Scroll to the bottom of the file and add your custom DG-ID routing blocks:
+
+codeIni  
+; --------------------------------------------------------------------
+; DG-ID 10: BrandMeister TG 314483
+; --------------------------------------------------------------------
+[DGId=10]
+Type=YSF2DMR
+Static=0
+Address=127.0.0.1
+Port=42035
+Local=42036
+RFHangTime=120
+NetHangTime=60
+Debug=0
+
+; --------------------------------------------------------------------
+; DG-ID 11: BrandMeister Worldwide America TG 93
+; --------------------------------------------------------------------
+[DGId=11]
+Type=YSF2DMR
+Static=0
+Address=127.0.0.1
+Port=42038
+Local=42037
+RFHangTime=120
+NetHangTime=60
+Debug=0
+
+; --------------------------------------------------------------------
+; DG-ID 99: Local Audio Parrot Echo Test
+; --------------------------------------------------------------------
+[DGId=99]
+Type=Parrot
+Static=0
+Address=127.0.0.1
+Port=42012
+Local=42013
+RFHangTime=30
+NetHangTime=30
+Debug=0
+Save and exit (Ctrl+O, Enter, Ctrl+X).
+
+Step 4: Create the ysf2dmr-*.ini Files & Configuration Checklist
+⚠️ AVOIDING BRANDMEISTER SERVER CONFLICT ERRORS:
+Error to Avoid:
+Script Engine: Repeater ID 1234567 has wrong configuration (xxx.xxx.xxx.xxx)
+
+If BrandMeister sees multiple simultaneous Homebrew connections using the exact same DMR ID and identical frequency metadata, its validation script engine flags it as a duplicate/conflicting repeater and disconnects you.
+
+The Fix:
+
+DMR ID + 2-digit SSID: In Id=, append a 2-digit SSID (e.g. 01, 02, or the DG-ID number) to your 7-digit DMR ID so each instance looks like an independent hotspot device (e.g., 315599901 and 315599902).
+
+Divergent Frequencies: Change RXFrequency= and TXFrequency= across all your ysf2dmr-*.ini files so they do not collide. A great trick is to encode the target DMR Talkgroup number into the tail end of the frequency (e.g., 435314483 for TG 314483, or 435000093 for TG 93). This completely prevents BM script validation collisions.
+
+📋 MUST-CHANGE CONFIGURATION CHECKLIST:
+When creating or cloning each ysf2dmr-*.ini file, customize these parameters:
+
+RXFrequency= & TXFrequency= (in [Info]): Make each file unique! (e.g., 435000000 + Target TG number).
+
+Callsign= (in [YSF Network]): Set to your amateur callsign.
+
+DstPort= (in [YSF Network]): Must match Local= in /etc/dgidgateway for this DG-ID.
+
+LocalPort= (in [YSF Network]): Must match Port= in /etc/dgidgateway for this DG-ID.
+
+Id= (in [DMR Network]): Your 7-digit DMR ID with an added 2-digit SSID (e.g., 315599901).
+
+StartupDstId= (in [DMR Network]): Target DMR Talkgroup (e.g., 314483 or 93).
+
+Address= (in [DMR Network]): Your closest BrandMeister Master server.
+
+Local= (in [DMR Network]): Unique outbound local UDP port per file (e.g., 62032 and 62033).
+
+Password= (in [DMR Network]): Your BrandMeister SelfCare Hotspot Security Password.
+
+File 1: /etc/ysf2dmr-314483.ini (for DG-ID 10)
+codeBash  
+sudo nano /etc/ysf2dmr-314483.ini
+codeIni  
+[Info]
+; Use TG number at the end of frequency to prevent BM duplicate repeater collision
+RXFrequency=435314483          ; <-- Frequency with TG 314483 suffix
+TXFrequency=435314483          ; <-- Frequency with TG 314483 suffix
+Power=1
+Latitude=33.553831
+Longitude=-117.106800
+Height=0
+Location="Murrieta, CA"
+Description=KE6UPI_WPSD
+URL=https://wpsd.radio
+
+[YSF Network]
+Callsign=YOUR_CALLSIGN         ; <-- [CHECKLIST] Your callsign
+Suffix=Y
+DstAddress=127.0.0.1
+DstPort=42036                  ; <-- [CHECKLIST] Matches /etc/dgidgateway DGId=10 Local=
+LocalAddress=127.0.0.1
+LocalPort=42035                ; <-- [CHECKLIST] Matches /etc/dgidgateway DGId=10 Port=
+EnableWiresX=1
+RemoteGateway=0
+HangTime=1000
+WiresXMakeUpper=1
+Daemon=1
+
+[DMR Network]
+Id=310000001                   ; <-- [CHECKLIST] 7-digit DMR ID + 2-digit SSID (e.g. 01)
+StartupDstId=314483            ; <-- [CHECKLIST] Target DMR Talkgroup (314483)
+StartupPC=0                    ; 0 = Group Call (Talkgroup)
+Slot=2                         ; Slot 2 for Hotspots
+Address=3102.master.brandmeister.network ; <-- [CHECKLIST] Closest BM Master
+Port=62031
+Jitter=500
+EnableUnlink=1
+TGUnlink=4000
+PCUnlink=0
+Local=62032                    ; Unique local UDP port for this instance
+Password="YOUR_BM_PASSWORD"    ; <-- [CHECKLIST] BrandMeister SelfCare Password
+TGListFile=/usr/local/etc/TGList_BM.txt
+Debug=0
+
+[DMR Id Lookup]
+File=/usr/local/etc/DMRIds.dat
+Time=24
+DropUnknown=0
+
+[Log]
+DisplayLevel=0
+FileLevel=2
+FilePath=/var/log/pi-star
+FileRoot=YSF2DMR-314483
+File 2: /etc/ysf2dmr-93.ini (for DG-ID 11)
+codeBash  
+sudo nano /etc/ysf2dmr-93.ini
+codeIni  
+[Info]
+; Use TG number at the end of frequency to prevent BM duplicate repeater collision
+RXFrequency=435000093          ; <-- Frequency with TG 93 suffix
+TXFrequency=435000093          ; <-- Frequency with TG 93 suffix
+Power=1
+Latitude=33.553831
+Longitude=-117.106800
+Height=0
+Location="Murrieta, CA"
+Description=KE6UPI_WPSD
+URL=https://wpsd.radio
+
+[YSF Network]
+Callsign=YOUR_CALLSIGN         ; <-- [CHECKLIST] Your callsign
+Suffix=Y
+DstAddress=127.0.0.1
+DstPort=42037                  ; <-- [CHECKLIST] Matches /etc/dgidgateway DGId=11 Local=
+LocalAddress=127.0.0.1
+LocalPort=42038                ; <-- [CHECKLIST] Matches /etc/dgidgateway DGId=11 Port=
+EnableWiresX=1
+RemoteGateway=0
+HangTime=1000
+WiresXMakeUpper=1
+Daemon=1
+
+[DMR Network]
+Id=310000002                   ; <-- [CHECKLIST] 7-digit DMR ID + 2-digit SSID (e.g. 02)
+StartupDstId=93                ; <-- [CHECKLIST] Target DMR Talkgroup (93)
+StartupPC=0                    ; 0 = Group Call (Talkgroup)
+Slot=2                         ; Slot 2 for Hotspots
+Address=3102.master.brandmeister.network ; <-- [CHECKLIST] Closest BM Master
+Port=62031
+Jitter=500
+EnableUnlink=1
+TGUnlink=4000
+PCUnlink=0
+Local=62033                    ; Unique local UDP port for this instance
+Password="YOUR_BM_PASSWORD"    ; <-- [CHECKLIST] BrandMeister SelfCare Password
+TGListFile=/usr/local/etc/TGList_BM.txt
+Debug=0
+
+[DMR Id Lookup]
+File=/usr/local/etc/DMRIds.dat
+Time=24
+DropUnknown=0
+
+[Log]
+DisplayLevel=0
+FileLevel=2
+FilePath=/var/log/pi-star
+FileRoot=YSF2DMR-93
+Step 5: Starting the Extra YSF2DMR Instances
+To launch your custom YSF2DMR background daemons automatically on boot, add their startup lines to /etc/rc.local (just above exit 0):
+
+codeBash  
+sudo nano /etc/rc.local
+Add:
+
+codeBash  
+/usr/local/bin/YSF2DMR /etc/ysf2dmr-314483.ini
+/usr/local/bin/YSF2DMR /etc/ysf2dmr-93.ini
+Start them manually in the background right now:
+
+codeBash  
+sudo /usr/local/bin/YSF2DMR /etc/ysf2dmr-314483.ini
+sudo /usr/local/bin/YSF2DMR /etc/ysf2dmr-93.ini
+
+# Restart DGIdGateway to reload your new DG-IDs:
+sudo systemctl restart dgidgateway
+
+# Return filesystem to read-only if applicable:
+rpi-ro
+Verify both processes are active:
+
+codeBash  
+ps aux | grep YSF2DMR
+Step 6: Operating from Your Yaesu Radio
+Set Voice Mode: Set your radio (FT-70D, FT-3D, FT-5D, FTM-200/300/400/500) to DN mode (Digital Narrow / V/D Mode 2).
+(Note: DMR vocoders only support half-rate AMBE+2 audio. Voice FR / VW mode is incompatible with DMR and will be rejected by the transcoder).
+
+Switching Talkgroups with DG-ID:
+
+DG-ID 10: Key up for 1 second. You are routed into BrandMeister TG 314483.
+
+DG-ID 11: Key up. You are switched into Worldwide America TG 93.
+
+DG-ID 99: Key up and test your voice. The local parrot will repeat your audio back.
+
+Receive DG-ID: Set your radio’s RX DG-ID to 00 (auto-open squelch for any incoming traffic) or match your TX DG-ID.

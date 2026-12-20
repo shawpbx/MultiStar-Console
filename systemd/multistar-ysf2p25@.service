@@ -1,0 +1,18 @@
+[Unit]
+Description=MultiStarConsole YSF2P25 Cross-Mode Bridge (DG-ID %i)
+After=network-online.target dgidgateway.service p25gateway.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+WorkingDirectory=/var/log/mmdvm
+ExecStart=/usr/local/bin/YSF2P25 /etc/mmdvmhost/dgid/ysf2p25-dgid%i.ini
+StandardOutput=append:/var/log/mmdvm/ysf2p25-dgid%i-stdout.log
+StandardError=append:/var/log/mmdvm/ysf2p25-dgid%i-stderr.log
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

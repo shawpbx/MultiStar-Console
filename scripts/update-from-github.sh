@@ -140,12 +140,35 @@ if [[ (! -x /usr/local/bin/YSFParrot || ! -x /usr/local/bin/DGIdGateway) ]] && c
   fi
 fi
 
-# Seed default DGIdGateway.ini if absent (never overwriting user edits)
-if [[ -d /etc/mmdvmhost && ! -f /etc/mmdvmhost/DGIdGateway.ini && -f "${INSTALL_DIR}/config/DGIdGateway.ini" ]]; then
-  install -m 0660 -o mmdvm -g mmdvm "${INSTALL_DIR}/config/DGIdGateway.ini" /etc/mmdvmhost/DGIdGateway.ini
+# Build missing YSF2DMR / YSF2P25 / YSF2NXDN binaries for DG-ID cross-mode channels
+if [[ (! -x /usr/local/bin/YSF2DMR || ! -x /usr/local/bin/YSF2P25 || ! -x /usr/local/bin/YSF2NXDN) ]] && command -v make >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1; then
+  write_state "updating" "building-cm" "Compiling YSF2DMR / YSF2P25 / YSF2NXDN from MMDVM_CM..." "${NEW_COMMIT}"
+  CM_JOBS=1
+  if [[ "${MEM_TOTAL_MB}" -ge 2048 ]]; then
+    CM_JOBS="$(nproc 2>/dev/null || echo 2)"
+    [[ "${CM_JOBS}" -gt 2 ]] && CM_JOBS=2
+  fi
+  if git clone --depth 1 https://github.com/juribeparada/MMDVM_CM.git "${TMP_DIR}/MMDVM_CM" >/dev/null 2>&1; then
+    for cm_bin in YSF2DMR YSF2P25 YSF2NXDN; do
+      if [[ ! -x "/usr/local/bin/${cm_bin}" && -d "${TMP_DIR}/MMDVM_CM/${cm_bin}" ]]; then
+        make -C "${TMP_DIR}/MMDVM_CM/${cm_bin}" -j"${CM_JOBS}" >/dev/null 2>&1 || make -C "${TMP_DIR}/MMDVM_CM/${cm_bin}" -j1 >/dev/null 2>&1 || true
+        if [[ -x "${TMP_DIR}/MMDVM_CM/${cm_bin}/${cm_bin}" ]]; then
+          install -m 0755 "${TMP_DIR}/MMDVM_CM/${cm_bin}/${cm_bin}" "/usr/local/bin/${cm_bin}"
+        fi
+      fi
+    done
+  fi
 fi
 
-for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service; do
+# Seed default DGIdGateway.ini and /etc/mmdvmhost/dgid directory if absent (never overwriting user edits)
+if [[ -d /etc/mmdvmhost ]]; then
+  install -d -m 0770 -o mmdvm -g mmdvm /etc/mmdvmhost/dgid
+  if [[ ! -f /etc/mmdvmhost/DGIdGateway.ini && -f "${INSTALL_DIR}/config/DGIdGateway.ini" ]]; then
+    install -m 0660 -o mmdvm -g mmdvm "${INSTALL_DIR}/config/DGIdGateway.ini" /etc/mmdvmhost/DGIdGateway.ini
+  fi
+fi
+
+for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
   if [[ -f "${INSTALL_DIR}/systemd/${unit}" ]]; then
     install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
   fi
@@ -161,7 +184,7 @@ if ! grep -q "/usr/local/sbin/multistarconsole-update" /etc/sudoers.d/multistarc
   fi
   rm -f "${SUDO_UPD_TMP}"
 fi
-if ! grep -q "ysfparrot.service" /etc/sudoers.d/multistarconsole 2>/dev/null; then
+if ! grep -q "multistar-ysf2dmr@" /etc/sudoers.d/multistarconsole 2>/dev/null; then
   SUDO_YSF_TMP="$(mktemp)"
   cat > "${SUDO_YSF_TMP}" <<'EOF'
 Cmnd_Alias MULTISTARCONSOLE_YSFSERVICES = \
@@ -171,12 +194,30 @@ Cmnd_Alias MULTISTARCONSOLE_YSFSERVICES = \
   /usr/bin/systemctl start dgidgateway.service, \
   /usr/bin/systemctl stop dgidgateway.service, \
   /usr/bin/systemctl restart dgidgateway.service, \
+  /usr/bin/systemctl start multistar-ysf2dmr@[0-9][0-9].service, \
+  /usr/bin/systemctl stop multistar-ysf2dmr@[0-9][0-9].service, \
+  /usr/bin/systemctl restart multistar-ysf2dmr@[0-9][0-9].service, \
+  /usr/bin/systemctl start multistar-ysf2p25@[0-9][0-9].service, \
+  /usr/bin/systemctl stop multistar-ysf2p25@[0-9][0-9].service, \
+  /usr/bin/systemctl restart multistar-ysf2p25@[0-9][0-9].service, \
+  /usr/bin/systemctl start multistar-ysf2nxdn@[0-9][0-9].service, \
+  /usr/bin/systemctl stop multistar-ysf2nxdn@[0-9][0-9].service, \
+  /usr/bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service, \
   /bin/systemctl start ysfparrot.service, \
   /bin/systemctl stop ysfparrot.service, \
   /bin/systemctl restart ysfparrot.service, \
   /bin/systemctl start dgidgateway.service, \
   /bin/systemctl stop dgidgateway.service, \
-  /bin/systemctl restart dgidgateway.service
+  /bin/systemctl restart dgidgateway.service, \
+  /bin/systemctl start multistar-ysf2dmr@[0-9][0-9].service, \
+  /bin/systemctl stop multistar-ysf2dmr@[0-9][0-9].service, \
+  /bin/systemctl restart multistar-ysf2dmr@[0-9][0-9].service, \
+  /bin/systemctl start multistar-ysf2p25@[0-9][0-9].service, \
+  /bin/systemctl stop multistar-ysf2p25@[0-9][0-9].service, \
+  /bin/systemctl restart multistar-ysf2p25@[0-9][0-9].service, \
+  /bin/systemctl start multistar-ysf2nxdn@[0-9][0-9].service, \
+  /bin/systemctl stop multistar-ysf2nxdn@[0-9][0-9].service, \
+  /bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service
 multistarconsole ALL=(root) NOPASSWD: MULTISTARCONSOLE_YSFSERVICES
 EOF
   if visudo -cf "${SUDO_YSF_TMP}" >/dev/null 2>&1; then
