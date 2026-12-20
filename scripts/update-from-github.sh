@@ -162,7 +162,8 @@ fi
 
 # Seed default DGIdGateway.ini and /etc/mmdvmhost/dgid directory if absent (never overwriting user edits)
 if [[ -d /etc/mmdvmhost ]]; then
-  install -d -m 0770 -o mmdvm -g mmdvm /etc/mmdvmhost/dgid
+  install -d -m 2770 -o mmdvm -g mmdvm /etc/mmdvmhost/dgid
+  chmod 2770 /etc/mmdvmhost/dgid 2>/dev/null || true
   if [[ ! -f /etc/mmdvmhost/DGIdGateway.ini && -f "${INSTALL_DIR}/config/DGIdGateway.ini" ]]; then
     install -m 0660 -o mmdvm -g mmdvm "${INSTALL_DIR}/config/DGIdGateway.ini" /etc/mmdvmhost/DGIdGateway.ini
   fi
@@ -184,7 +185,7 @@ if ! grep -q "/usr/local/sbin/multistarconsole-update" /etc/sudoers.d/multistarc
   fi
   rm -f "${SUDO_UPD_TMP}"
 fi
-if ! grep -q "multistar-ysf2dmr@" /etc/sudoers.d/multistarconsole 2>/dev/null; then
+if ! grep -q "systemctl enable multistar-ysf2dmr@" /etc/sudoers.d/multistarconsole /etc/sudoers.d/multistarconsole-ysfservices 2>/dev/null; then
   SUDO_YSF_TMP="$(mktemp)"
   cat > "${SUDO_YSF_TMP}" <<'EOF'
 Cmnd_Alias MULTISTARCONSOLE_YSFSERVICES = \
@@ -197,12 +198,18 @@ Cmnd_Alias MULTISTARCONSOLE_YSFSERVICES = \
   /usr/bin/systemctl start multistar-ysf2dmr@[0-9][0-9].service, \
   /usr/bin/systemctl stop multistar-ysf2dmr@[0-9][0-9].service, \
   /usr/bin/systemctl restart multistar-ysf2dmr@[0-9][0-9].service, \
+  /usr/bin/systemctl enable multistar-ysf2dmr@[0-9][0-9].service, \
+  /usr/bin/systemctl disable multistar-ysf2dmr@[0-9][0-9].service, \
   /usr/bin/systemctl start multistar-ysf2p25@[0-9][0-9].service, \
   /usr/bin/systemctl stop multistar-ysf2p25@[0-9][0-9].service, \
   /usr/bin/systemctl restart multistar-ysf2p25@[0-9][0-9].service, \
+  /usr/bin/systemctl enable multistar-ysf2p25@[0-9][0-9].service, \
+  /usr/bin/systemctl disable multistar-ysf2p25@[0-9][0-9].service, \
   /usr/bin/systemctl start multistar-ysf2nxdn@[0-9][0-9].service, \
   /usr/bin/systemctl stop multistar-ysf2nxdn@[0-9][0-9].service, \
   /usr/bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service, \
+  /usr/bin/systemctl enable multistar-ysf2nxdn@[0-9][0-9].service, \
+  /usr/bin/systemctl disable multistar-ysf2nxdn@[0-9][0-9].service, \
   /bin/systemctl start ysfparrot.service, \
   /bin/systemctl stop ysfparrot.service, \
   /bin/systemctl restart ysfparrot.service, \
@@ -212,12 +219,18 @@ Cmnd_Alias MULTISTARCONSOLE_YSFSERVICES = \
   /bin/systemctl start multistar-ysf2dmr@[0-9][0-9].service, \
   /bin/systemctl stop multistar-ysf2dmr@[0-9][0-9].service, \
   /bin/systemctl restart multistar-ysf2dmr@[0-9][0-9].service, \
+  /bin/systemctl enable multistar-ysf2dmr@[0-9][0-9].service, \
+  /bin/systemctl disable multistar-ysf2dmr@[0-9][0-9].service, \
   /bin/systemctl start multistar-ysf2p25@[0-9][0-9].service, \
   /bin/systemctl stop multistar-ysf2p25@[0-9][0-9].service, \
   /bin/systemctl restart multistar-ysf2p25@[0-9][0-9].service, \
+  /bin/systemctl enable multistar-ysf2p25@[0-9][0-9].service, \
+  /bin/systemctl disable multistar-ysf2p25@[0-9][0-9].service, \
   /bin/systemctl start multistar-ysf2nxdn@[0-9][0-9].service, \
   /bin/systemctl stop multistar-ysf2nxdn@[0-9][0-9].service, \
-  /bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service
+  /bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service, \
+  /bin/systemctl enable multistar-ysf2nxdn@[0-9][0-9].service, \
+  /bin/systemctl disable multistar-ysf2nxdn@[0-9][0-9].service
 multistarconsole ALL=(root) NOPASSWD: MULTISTARCONSOLE_YSFSERVICES
 EOF
   if visudo -cf "${SUDO_YSF_TMP}" >/dev/null 2>&1; then
@@ -248,6 +261,16 @@ if [[ -x /usr/local/bin/YSFParrot ]]; then
 fi
 if [[ -x /usr/local/bin/DGIdGateway ]]; then
   systemctl enable --now dgidgateway.service 2>/dev/null || true
+fi
+# Enable & start all configured per-DG-ID bridge instances at boot (ysf2dmr/ysf2p25/ysf2nxdn)
+if [[ -d /etc/mmdvmhost/dgid ]]; then
+  for ini_path in /etc/mmdvmhost/dgid/ysf2*-dgid[0-9][0-9].ini; do
+    [[ -f "${ini_path}" ]] || continue
+    ini_base="$(basename "${ini_path}")"
+    if [[ "${ini_base}" =~ ^(ysf2dmr|ysf2p25|ysf2nxdn)-dgid([0-9]{2})\.ini$ ]]; then
+      systemctl enable --now "multistar-${BASH_REMATCH[1]}@${BASH_REMATCH[2]}.service" 2>/dev/null || true
+    fi
+  done
 fi
 
 write_state "completed" "restarting" "Updated to ${NEW_COMMIT} (${NEW_SUBJECT}). Restarting dashboard..." "${NEW_COMMIT}"

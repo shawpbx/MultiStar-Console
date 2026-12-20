@@ -413,7 +413,8 @@ fi
 # 6. Seed Clean Default Configuration & Lookup Files
 # ---------------------------------------------------------------------------
 log "Installing clean default configs into ${CONFIG_DIR} and log dir ${LOG_DIR}..."
-install -d -m 0770 -o mmdvm -g mmdvm "${CONFIG_DIR}" "${CONFIG_DIR}/dgid"
+install -d -m 0770 -o mmdvm -g mmdvm "${CONFIG_DIR}"
+install -d -m 2770 -o mmdvm -g mmdvm "${CONFIG_DIR}/dgid"
 install -d -m 0775 -o mmdvm -g mmdvm "${LOG_DIR}"
 install -d -m 0755 /usr/local/share/p25gateway/Audio /usr/local/share/nxdngateway/Audio
 
@@ -616,21 +617,33 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /usr/bin/systemctl start multistar-ysf2dmr@[0-9][0-9].service, \
   /usr/bin/systemctl stop multistar-ysf2dmr@[0-9][0-9].service, \
   /usr/bin/systemctl restart multistar-ysf2dmr@[0-9][0-9].service, \
+  /usr/bin/systemctl enable multistar-ysf2dmr@[0-9][0-9].service, \
+  /usr/bin/systemctl disable multistar-ysf2dmr@[0-9][0-9].service, \
   /usr/bin/systemctl start multistar-ysf2p25@[0-9][0-9].service, \
   /usr/bin/systemctl stop multistar-ysf2p25@[0-9][0-9].service, \
   /usr/bin/systemctl restart multistar-ysf2p25@[0-9][0-9].service, \
+  /usr/bin/systemctl enable multistar-ysf2p25@[0-9][0-9].service, \
+  /usr/bin/systemctl disable multistar-ysf2p25@[0-9][0-9].service, \
   /usr/bin/systemctl start multistar-ysf2nxdn@[0-9][0-9].service, \
   /usr/bin/systemctl stop multistar-ysf2nxdn@[0-9][0-9].service, \
   /usr/bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service, \
+  /usr/bin/systemctl enable multistar-ysf2nxdn@[0-9][0-9].service, \
+  /usr/bin/systemctl disable multistar-ysf2nxdn@[0-9][0-9].service, \
   /bin/systemctl start multistar-ysf2dmr@[0-9][0-9].service, \
   /bin/systemctl stop multistar-ysf2dmr@[0-9][0-9].service, \
   /bin/systemctl restart multistar-ysf2dmr@[0-9][0-9].service, \
+  /bin/systemctl enable multistar-ysf2dmr@[0-9][0-9].service, \
+  /bin/systemctl disable multistar-ysf2dmr@[0-9][0-9].service, \
   /bin/systemctl start multistar-ysf2p25@[0-9][0-9].service, \
   /bin/systemctl stop multistar-ysf2p25@[0-9][0-9].service, \
   /bin/systemctl restart multistar-ysf2p25@[0-9][0-9].service, \
+  /bin/systemctl enable multistar-ysf2p25@[0-9][0-9].service, \
+  /bin/systemctl disable multistar-ysf2p25@[0-9][0-9].service, \
   /bin/systemctl start multistar-ysf2nxdn@[0-9][0-9].service, \
   /bin/systemctl stop multistar-ysf2nxdn@[0-9][0-9].service, \
   /bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service, \
+  /bin/systemctl enable multistar-ysf2nxdn@[0-9][0-9].service, \
+  /bin/systemctl disable multistar-ysf2nxdn@[0-9][0-9].service, \
   /usr/bin/systemctl reboot, \
   /usr/bin/systemctl poweroff, \
   /bin/systemctl reboot, \
@@ -656,6 +669,17 @@ systemctl enable --now multistarconsole-oled.service || true
 systemctl disable --now ysfgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true
 systemctl enable --now ysfparrot.service dgidgateway.service || true
 systemctl enable --now mmdvmhost.service || true
+
+# Enable & start any configured per-DG-ID bridge instances (e.g. ysf2dmr-dgid10.ini -> multistar-ysf2dmr@10.service)
+if [[ -d "${CONFIG_DIR}/dgid" ]]; then
+  for ini_path in "${CONFIG_DIR}"/dgid/ysf2*-dgid[0-9][0-9].ini; do
+    [[ -f "${ini_path}" ]] || continue
+    ini_base="$(basename "${ini_path}")"
+    if [[ "${ini_base}" =~ ^(ysf2dmr|ysf2p25|ysf2nxdn)-dgid([0-9]{2})\.ini$ ]]; then
+      systemctl enable --now "multistar-${BASH_REMATCH[1]}@${BASH_REMATCH[2]}.service" 2>/dev/null || true
+    fi
+  done
+fi
 
 HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 HOST_IP="${HOST_IP:-127.0.0.1}"

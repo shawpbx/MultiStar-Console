@@ -2,6 +2,7 @@
 Description=MultiStarConsole YSF2P25 Cross-Mode Bridge (DG-ID %i)
 After=network-online.target dgidgateway.service p25gateway.service
 Wants=network-online.target
+ConditionPathExists=/etc/mmdvmhost/dgid/ysf2p25-dgid%i.ini
 
 [Service]
 Type=simple

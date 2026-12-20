@@ -784,6 +784,20 @@ async function runSystemctlControl(action: 'start' | 'stop' | 'restart', unit: s
   return (stdout || stderr).trim();
 }
 
+async function runSystemctlBootToggle(action: 'enable' | 'disable', unit: string): Promise<string> {
+  if (action !== 'enable' && action !== 'disable') {
+    throw new Error('Unsupported systemd boot action');
+  }
+  if (!DGID_TEMPLATE_UNIT_RE.test(unit)) {
+    throw new Error(`Boot toggle is only permitted for managed DG-ID bridge units: ${unit}`);
+  }
+  const isRoot = typeof process.geteuid === 'function' && process.geteuid() === 0;
+  const cmd = isRoot ? 'systemctl' : 'sudo';
+  const args = isRoot ? [action, unit] : ['-n', '/usr/bin/systemctl', action, unit];
+  const { stdout, stderr } = await execFileAsync(cmd, args, { timeout: 15_000 });
+  return (stdout || stderr).trim();
+}
+
 async function getBridgeStatus(bridge: CrossModeBridgeId) {
   if (MOCK_MODE) {
     const running = mockBridgeRunning[bridge];
@@ -3675,6 +3689,91 @@ async function startServer() {
         }
         saveDgidInstances(cfgDir, savedInstances);
         generateBridgeIniFiles(cfgDir, cleanRoutes, savedInstances);
+
+        const restartServices = body.restartServices !== false;
+        const prevUnits = new Set<string>();
+        for (const [idStr, inst] of Object.entries(existingInstances)) {
+          const u = bridgeServiceUnit(inst.type, Number(idStr));
+          if (u) prevUnits.add(u);
+        }
+        const nextEntries: Array<{ dgId: number; type: string; unit: string }> = [];
+        for (const [idStr, inst] of Object.entries(savedInstances)) {
+          const dgId = Number(idStr);
+          const u = bridgeServiceUnit(inst.type, dgId);
+          if (u && isAllowedSystemdUnit(u)) {
+            nextEntries.push({ dgId, type: inst.type, unit: u });
+          }
+        }
+        const nextUnits = new Set(nextEntries.map((e) => e.unit));
+        const removedUnits = [...prevUnits].filter((u) => !nextUnits.has(u));
+
+        const startedUnits: string[] = [];
+        const serviceWarnings: string[] = [];
+
+        if (MOCK_MODE) {
+          const ts = formatMmdvmTimestamp();
+          for (const unit of removedUnits) {
+            mockDgidInstances[unit] = false;
+            appendLogLineAndBroadcast(`I: ${ts} systemctl disable --now ${unit}: stopped (MOCK_MODE)`);
+          }
+          if (restartServices) {
+            for (const entry of nextEntries) {
+              mockDgidInstances[entry.unit] = true;
+              startedUnits.push(entry.unit);
+              appendLogLineAndBroadcast(`I: ${ts} systemctl enable --now ${entry.unit}: started (MOCK_MODE)`);
+            }
+          }
+        } else {
+          for (const unit of removedUnits) {
+            try {
+              await runSystemctlControl('stop', unit);
+            } catch {
+              // ignore if already stopped
+            }
+            try {
+              await runSystemctlBootToggle('disable', unit);
+            } catch {
+              // ignore if already disabled
+            }
+          }
+          if (restartServices) {
+            for (const entry of nextEntries) {
+              const binPath = `/usr/local/bin/${entry.type}`;
+              if (!fs.existsSync(binPath)) {
+                serviceWarnings.push(`${entry.unit}: binary ${binPath} not installed`);
+                continue;
+              }
+              try {
+                await runSystemctlBootToggle('enable', entry.unit);
+              } catch (err) {
+                serviceWarnings.push(`${entry.unit} boot-enable skipped (${err instanceof Error ? err.message : 'sudoers'})`);
+              }
+              try {
+                await runSystemctlControl('restart', entry.unit);
+                startedUnits.push(entry.unit);
+              } catch (err) {
+                serviceWarnings.push(`${entry.unit} failed to start (${err instanceof Error ? err.message : 'error'})`);
+              }
+            }
+          }
+        }
+
+        let message = 'Saved DGIdGateway routes, YSFParrot port, and per-channel bridge INI files.';
+        if (startedUnits.length > 0) {
+          message = `Saved DG-ID routes, enabled on boot, and started: ${startedUnits.join(', ')}.`;
+        }
+        if (serviceWarnings.length > 0) {
+          message = `${message} Warning: ${serviceWarnings.join('; ')}`;
+        }
+
+        res.json({
+          ok: true,
+          startedUnits,
+          warnings: serviceWarnings,
+          message,
+          data: await buildYsfServicesPayload(),
+        });
+        return;
       }
 
       res.json({
@@ -3868,9 +3967,24 @@ async function startServer() {
         });
       }
 
+      for (const [idStr, inst] of Object.entries(newInstances)) {
+        const unit = bridgeServiceUnit(inst.type, Number(idStr));
+        if (!unit || !isAllowedSystemdUnit(unit)) continue;
+        if (MOCK_MODE) {
+          mockDgidInstances[unit] = true;
+        } else if (fs.existsSync(`/usr/local/bin/${inst.type}`)) {
+          try {
+            await runSystemctlBootToggle('enable', unit);
+          } catch {
+            // ignore
+          }
+          await restartUnitIfAvailable(unit);
+        }
+      }
+
       const message =
         changes.length > 0
-          ? `Port Broker resolved ${changes.length} conflict(s) and regenerated bridge INI files.`
+          ? `Port Broker resolved ${changes.length} conflict(s), regenerated bridge INI files, and restarted bridge services.`
           : 'All UDP ports, BrandMeister SSIDs, and divergent frequencies are already collision-free.';
       res.json({ ok: true, changes, message, data: await buildYsfServicesPayload() });
     } catch (err) {
@@ -3955,6 +4069,13 @@ async function startServer() {
       const ts = new Date().toISOString().replace('T', ' ').slice(0, 23);
       appendLogLineAndBroadcast(`I: ${ts} systemctl ${action} ${unit}: ok (MOCK_MODE)`);
     } else {
+      if (action === 'start' || action === 'restart') {
+        try {
+          await runSystemctlBootToggle('enable', unit);
+        } catch {
+          // ignore if already enabled
+        }
+      }
       await runSystemctlControl(action as 'start' | 'stop' | 'restart', unit);
     }
 
@@ -4195,7 +4316,7 @@ async function startServer() {
               name: `${route.type} (DG-ID ${route.dgId})`,
               category: 'bridge',
               description: `Per-DG-ID ${route.type} bridge instance for slot ${route.dgId}`,
-              defaultBoot: false,
+              defaultBoot: true,
             });
           }
         }

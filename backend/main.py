@@ -797,6 +797,27 @@ def _run_systemctl_control(action: Literal["start", "stop", "restart"], unit: st
     return (proc.stdout or "").strip()
 
 
+def _run_systemctl_boot_toggle(action: Literal["enable", "disable"], unit: str) -> str:
+    if action not in {"enable", "disable"}:
+        raise HTTPException(status_code=400, detail="Unsupported boot toggle action")
+    if not DGID_TEMPLATE_UNIT_RE.match(unit):
+        raise HTTPException(status_code=400, detail="Boot toggle is only permitted for managed DG-ID bridge units")
+
+    systemctl_bin = _resolve_systemctl_bin()
+    cmd = [systemctl_bin, action, unit] if os.geteuid() == 0 else ["sudo", "-n", systemctl_bin, action, unit]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        shell=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"systemctl {action} {unit} failed").strip()
+        raise HTTPException(status_code=500, detail=detail)
+    return (proc.stdout or "").strip()
+
+
 def get_service_status() -> dict:
     if MOCK_MODE:
         uptime_secs = int((datetime.now(timezone.utc) - state.mock_started_at).total_seconds()) if state.mock_running else 0
@@ -3208,27 +3229,85 @@ async def api_update_ysf_services_config(request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # Track previous vs next DG-ID bridge units so removed bridges stop/disable and new/updated bridges enable & start
+    prev_bridge_units: set[str] = {
+        u
+        for dg_id, inst in existing_instances.items()
+        if (u := bridge_service_unit(str(inst.get("type", "")), int(dg_id)))
+    }
+    next_bridge_entries: list[tuple[int, str, str]] = []
+    for dg_id, inst in saved_instances.items():
+        r_type = str(inst["type"])
+        unit = bridge_service_unit(r_type, dg_id)
+        if unit and _is_allowed_systemd_unit(unit):
+            next_bridge_entries.append((dg_id, r_type, unit))
+    next_bridge_units = {u for _, _, u in next_bridge_entries}
+    removed_bridge_units = prev_bridge_units - next_bridge_units
+
     # Re-apply current routing mode ports in case DG-ID 0 Gateway ports changed
     dgid_running, _ = _query_ysf_service_state("dgidgateway")
     current_mode = detect_ysf_routing_mode(cfg_dir, dgid_running)
     if current_mode == "dgidgateway":
         apply_ysf_routing_mode(cfg_dir, "dgidgateway")
 
-    if restart_services and not MOCK_MODE:
-        for key, unit in YSF_SERVICE_UNITS.items():
-            running, _ = _query_ysf_service_state(key)
-            if running:
-                _restart_unit_if_available(unit)
-        for dg_id, inst in saved_instances.items():
-            unit = bridge_service_unit(str(inst["type"]), dg_id)
-            if unit:
-                running, _ = _query_dgid_instance_state(unit)
+    started_units: list[str] = []
+    service_warnings: list[str] = []
+
+    if MOCK_MODE:
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
+        for unit in sorted(removed_bridge_units):
+            state.mock_dgid_instances[unit] = False
+            append_log_line(f"I: {ts} systemctl disable --now {unit}: stopped (MOCK_MODE)")
+        if restart_services:
+            for _, _, unit in next_bridge_entries:
+                state.mock_dgid_instances[unit] = True
+                started_units.append(unit)
+                append_log_line(f"I: {ts} systemctl enable --now {unit}: started (MOCK_MODE)")
+    else:
+        for unit in sorted(removed_bridge_units):
+            try:
+                _run_systemctl_control("stop", unit)
+            except Exception:
+                pass
+            try:
+                _run_systemctl_boot_toggle("disable", unit)
+            except Exception:
+                pass
+
+        if restart_services:
+            for key, unit in YSF_SERVICE_UNITS.items():
+                running, _ = _query_ysf_service_state(key)
                 if running:
                     _restart_unit_if_available(unit)
 
+            for _, r_type, unit in next_bridge_entries:
+                binary_path = f"/usr/local/bin/{r_type}"
+                if not os.access(binary_path, os.X_OK):
+                    service_warnings.append(f"{unit}: binary {binary_path} not installed")
+                    continue
+                try:
+                    _run_systemctl_boot_toggle("enable", unit)
+                except Exception as exc:
+                    detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                    service_warnings.append(f"{unit} boot-enable skipped ({detail})")
+                try:
+                    _run_systemctl_control("restart", unit)
+                    started_units.append(unit)
+                except Exception as exc:
+                    detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                    service_warnings.append(f"{unit} failed to start ({detail})")
+
+    msg = "Saved DGIdGateway routes, YSFParrot port, and per-channel bridge INI files."
+    if started_units:
+        msg = f"Saved DG-ID routes, enabled on boot, and started: {', '.join(started_units)}."
+    if service_warnings:
+        msg = f"{msg} Warning: {'; '.join(service_warnings)}"
+
     return {
         "ok": True,
-        "message": "Saved DGIdGateway routes, YSFParrot port, and per-channel bridge INI files.",
+        "startedUnits": started_units,
+        "warnings": service_warnings,
+        "message": msg,
         "data": _build_ysf_services_payload(),
     }
 
@@ -3396,8 +3475,23 @@ async def api_broker_rebalance(request: Request):
     if detect_ysf_routing_mode(cfg_dir, dgid_running) == "dgidgateway":
         apply_ysf_routing_mode(cfg_dir, "dgidgateway")
 
+    # Ensure all rebalanced DG-ID bridges remain enabled at boot and reloaded with updated INIs
+    for dg_id, inst in new_instances.items():
+        r_type = str(inst["type"])
+        unit = bridge_service_unit(r_type, dg_id)
+        if not unit or not _is_allowed_systemd_unit(unit):
+            continue
+        if MOCK_MODE:
+            state.mock_dgid_instances[unit] = True
+        elif os.access(f"/usr/local/bin/{r_type}", os.X_OK):
+            try:
+                _run_systemctl_boot_toggle("enable", unit)
+            except Exception:
+                pass
+            _restart_unit_if_available(unit)
+
     msg = (
-        f"Port Broker resolved {len(changes)} conflict(s) and regenerated bridge INI files."
+        f"Port Broker resolved {len(changes)} conflict(s), regenerated bridge INI files, and restarted bridge services."
         if changes
         else "All UDP ports, BrandMeister SSIDs, and divergent frequencies are already collision-free."
     )
@@ -3466,11 +3560,16 @@ async def api_control_dgid_instance(dg_id: int, action: str):
         append_log_line(f"I: {ts} systemctl {act} {unit}: ok (MOCK_MODE)")
     else:
         binary_path = f"/usr/local/bin/{route_type}"
-        if act in {"start", "restart"} and not os.access(binary_path, os.X_OK):
-            raise HTTPException(
-                status_code=409,
-                detail=f"{route_type} binary is not installed at {binary_path}. Run GitHub Update or install.sh first.",
-            )
+        if act in {"start", "restart"}:
+            if not os.access(binary_path, os.X_OK):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"{route_type} binary is not installed at {binary_path}. Run GitHub Update or install.sh first.",
+                )
+            try:
+                _run_systemctl_boot_toggle("enable", unit)
+            except Exception:
+                pass
         _run_systemctl_control(act, unit)  # type: ignore[arg-type]
 
     return {
@@ -3735,7 +3834,7 @@ def _build_services_overview() -> dict:
 
     # Include any configured DG-ID cross-mode bridge instances dynamically
     try:
-        dgid_cfg = ysf_services.parse_dgid_gateway_ini(_ensure_dgid_ini())
+        dgid_cfg = read_dgid_gateway_config(MMDVM_INI_PATH.parent)
         for route in dgid_cfg.get("routes", []):
             rtype = str(route.get("type") or "")
             if rtype in {"YSF2DMR", "YSF2P25", "YSF2NXDN"}:
@@ -3748,7 +3847,7 @@ def _build_services_overview() -> dict:
                             "name": f"{rtype} (DG-ID {dg_id})",
                             "category": "bridge",
                             "description": f"Per-DG-ID {rtype} bridge instance for slot {dg_id}",
-                            "defaultBoot": False,
+                            "defaultBoot": True,
                         }
                     )
     except Exception:

@@ -458,10 +458,11 @@ export function DgidConfigView({ onNotify }: DgidConfigViewProps) {
             type="button"
             disabled={saving || busyKey !== null}
             onClick={() => void handleSave()}
+            title="Save DGIdGateway.ini, generate per-DG-ID bridge INIs, enable them on boot, and start their systemd services"
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Save className="h-3.5 w-3.5" />
-            <span>{saving ? 'Saving...' : 'Save & Generate INIs'}</span>
+            <span>{saving ? 'Saving & Starting...' : 'Save, Enable & Start'}</span>
           </button>
         </div>
       </div>

@@ -2,6 +2,7 @@
 Description=MultiStarConsole YSF2DMR Cross-Mode Bridge (DG-ID %i)
 After=network-online.target dgidgateway.service
 Wants=network-online.target
+ConditionPathExists=/etc/mmdvmhost/dgid/ysf2dmr-dgid%i.ini
 
 [Service]
 Type=simple
