@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { FileCode2, Sliders, Terminal } from 'lucide-react';
+import { FileCode2, Server, Sliders, Terminal } from 'lucide-react';
 import { ArchitectureView } from './components/ArchitectureView';
 import { ConfigEditorView } from './components/ConfigEditorView';
 import { CrossModeView } from './components/CrossModeView';
@@ -8,6 +8,7 @@ import { FleetControlView } from './components/FleetControlView';
 import { FleetStatusPage } from './components/FleetStatusPage';
 import { LiveActivityView } from './components/LiveActivityView';
 import { RawLogView } from './components/RawLogView';
+import { ServiceControlView } from './components/ServiceControlView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import type {
@@ -33,6 +34,7 @@ interface ToastMessage {
 
 const SETUP_SUB_TABS: Array<{ id: SetupSubTab; label: string; icon: typeof Sliders }> = [
   { id: 'config', label: 'Configuration', icon: Sliders },
+  { id: 'service', label: 'Service', icon: Server },
   { id: 'logs', label: 'Raw Log', icon: Terminal },
   { id: 'install', label: 'Install & System', icon: FileCode2 },
 ];
@@ -411,7 +413,10 @@ export default function App() {
   };
 
   const isSetupView =
-    activeTab === 'config' || activeTab === 'logs' || activeTab === 'install';
+    activeTab === 'config' ||
+    activeTab === 'service' ||
+    activeTab === 'logs' ||
+    activeTab === 'install';
 
   if (isStandaloneBeacon) {
     return <FleetStatusPage standalone onNotify={pushToast} />;
@@ -466,7 +471,7 @@ export default function App() {
               <div>
                 <h2 className="text-base font-semibold text-slate-100">Setup</h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Configure MMDVMHost hardware &amp; modes, inspect raw logs, and review native system files.
+                  Configure MMDVMHost hardware &amp; modes, control systemd services &amp; host power, inspect logs, and review system files.
                 </p>
               </div>
               <div
@@ -521,6 +526,16 @@ export default function App() {
               config={config}
               loading={loadingConfig}
               onSaveConfig={handleSaveConfig}
+            />
+          )}
+
+          {activeTab === 'service' && (
+            <ServiceControlView
+              onNotify={pushToast}
+              onMmdvmStatusChange={(nextStatus) => {
+                setStatus(nextStatus);
+                setActiveTransmission(nextStatus.activeTransmission || null);
+              }}
             />
           )}
 

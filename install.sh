@@ -631,6 +631,10 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /bin/systemctl start multistar-ysf2nxdn@[0-9][0-9].service, \
   /bin/systemctl stop multistar-ysf2nxdn@[0-9][0-9].service, \
   /bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service, \
+  /usr/bin/systemctl reboot, \
+  /usr/bin/systemctl poweroff, \
+  /bin/systemctl reboot, \
+  /bin/systemctl poweroff, \
   /usr/local/sbin/multistarconsole-update ""
 
 multistarconsole ALL=(root) NOPASSWD: MULTISTARCONSOLE_SYSTEMCTL

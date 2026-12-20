@@ -2,7 +2,7 @@ export type ModeGroup = 'DMR' | 'YSF' | 'D-Star' | 'P25' | 'NXDN';
 
 export type DigitalModeId = 'dmr' | 'ysf' | 'dstar' | 'p25' | 'nxdn';
 
-export type SetupSubTab = 'config' | 'logs' | 'install';
+export type SetupSubTab = 'config' | 'service' | 'logs' | 'install';
 
 export type NavTab = 'live' | 'dgid' | 'crossmode' | 'beacon' | 'fleet' | SetupSubTab;
 
@@ -582,4 +582,29 @@ export interface YsfServicesResponse {
   portBroker: PortBrokerSummary;
   mockMode: boolean;
 }
+
+// ---------------------------------------------------------------------------
+// Service Manager & Host Power Types (Setup -> Service)
+// ---------------------------------------------------------------------------
+export interface ManagedServiceItem {
+  unit: string;
+  name: string;
+  category: 'core' | 'gateway' | 'bridge' | 'display';
+  description: string;
+  running: boolean;
+  state: 'RUNNING' | 'STOPPED' | 'UNKNOWN' | 'UNAVAILABLE';
+  subState: string | null;
+  enabledOnBoot: boolean | null;
+  uptimeSeconds: number | null;
+  installed: boolean;
+}
+
+export interface ServicesOverviewResponse {
+  hostname: string;
+  platform: string;
+  hostUptimeSeconds: number;
+  mockMode: boolean;
+  services: ManagedServiceItem[];
+}
+
 

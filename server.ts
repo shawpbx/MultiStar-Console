@@ -3983,6 +3983,384 @@ async function startServer() {
     res.json({ ok: true, message: `${unit} ${action} completed.`, data: await buildYsfServicesPayload() });
   });
 
+  // 7c. Service Manager & Host Power Controls (Setup -> Service)
+  const MANAGED_SERVICE_CATALOG: Array<{
+    unit: string;
+    name: string;
+    category: 'core' | 'gateway' | 'bridge' | 'display';
+    description: string;
+    defaultBoot: boolean;
+  }> = [
+    {
+      unit: 'mmdvmhost.service',
+      name: 'MMDVMHost',
+      category: 'core',
+      description: 'Multi-mode digital voice modem host daemon',
+      defaultBoot: true,
+    },
+    {
+      unit: 'dgidgateway.service',
+      name: 'DGIdGateway',
+      category: 'gateway',
+      description: 'Yaesu System Fusion DG-ID multi-route gateway',
+      defaultBoot: true,
+    },
+    {
+      unit: 'ysfparrot.service',
+      name: 'YSFParrot',
+      category: 'gateway',
+      description: 'Local YSF echo and audio test reflector',
+      defaultBoot: true,
+    },
+    {
+      unit: 'ysfgateway.service',
+      name: 'YSFGateway',
+      category: 'gateway',
+      description: 'Legacy YSF reflector gateway (disabled on boot)',
+      defaultBoot: false,
+    },
+    {
+      unit: 'p25gateway.service',
+      name: 'P25Gateway',
+      category: 'gateway',
+      description: 'APCO Project 25 reflector gateway (disabled on boot)',
+      defaultBoot: false,
+    },
+    {
+      unit: 'nxdngateway.service',
+      name: 'NXDNGateway',
+      category: 'gateway',
+      description: 'NXDN reflector gateway (disabled on boot)',
+      defaultBoot: false,
+    },
+    {
+      unit: 'multistarconsole-oled.service',
+      name: 'OLED Display',
+      category: 'display',
+      description: 'I2C OLED station status display daemon',
+      defaultBoot: true,
+    },
+    {
+      unit: 'ysf2dmr.service',
+      name: 'YSF2DMR',
+      category: 'bridge',
+      description: 'Global YSF to DMR cross-mode bridge',
+      defaultBoot: false,
+    },
+    {
+      unit: 'dmr2ysf.service',
+      name: 'DMR2YSF',
+      category: 'bridge',
+      description: 'Global DMR to YSF cross-mode bridge',
+      defaultBoot: false,
+    },
+    {
+      unit: 'ysf2p25.service',
+      name: 'YSF2P25',
+      category: 'bridge',
+      description: 'Global YSF to P25 cross-mode bridge',
+      defaultBoot: false,
+    },
+    {
+      unit: 'ysf2nxdn.service',
+      name: 'YSF2NXDN',
+      category: 'bridge',
+      description: 'Global YSF to NXDN cross-mode bridge',
+      defaultBoot: false,
+    },
+    {
+      unit: 'dmr2nxdn.service',
+      name: 'DMR2NXDN',
+      category: 'bridge',
+      description: 'Global DMR to NXDN cross-mode bridge',
+      defaultBoot: false,
+    },
+  ];
+
+  const mockExtraServices: Record<string, boolean> = {
+    'p25gateway.service': false,
+    'nxdngateway.service': false,
+    'multistarconsole-oled.service': true,
+  };
+
+  const getMockUnitRunning = (unit: string): boolean => {
+    if (unit === MMDVM_SERVICE) return mockRunning;
+    if (unit === 'dgidgateway.service') return Boolean(mockYsfServices.dgidgateway);
+    if (unit === 'ysfparrot.service') return Boolean(mockYsfServices.ysfparrot);
+    if (unit === 'ysfgateway.service') return Boolean(mockYsfServices.ysfgateway);
+    if (unit in mockExtraServices) return Boolean(mockExtraServices[unit]);
+    if (unit.endsWith('.service')) {
+      const base = unit.slice(0, -8) as CrossModeBridgeId;
+      if (ALLOWED_BRIDGE_SET.has(base)) return Boolean(mockBridgeRunning[base]);
+    }
+    if (DGID_TEMPLATE_UNIT_RE.test(unit)) return Boolean(mockDgidInstances[unit]);
+    return false;
+  };
+
+  const setMockUnitRunning = (unit: string, running: boolean): void => {
+    if (unit === MMDVM_SERVICE) {
+      mockRunning = running;
+      if (running) {
+        mockStartedAt = Date.now();
+      } else {
+        activeTransmission = null;
+      }
+      return;
+    }
+    if (unit === 'dgidgateway.service') {
+      mockYsfServices.dgidgateway = running;
+      return;
+    }
+    if (unit === 'ysfparrot.service') {
+      mockYsfServices.ysfparrot = running;
+      return;
+    }
+    if (unit === 'ysfgateway.service') {
+      mockYsfServices.ysfgateway = running;
+      return;
+    }
+    if (unit in mockExtraServices) {
+      mockExtraServices[unit] = running;
+      return;
+    }
+    if (unit.endsWith('.service')) {
+      const base = unit.slice(0, -8) as CrossModeBridgeId;
+      if (ALLOWED_BRIDGE_SET.has(base)) {
+        mockBridgeRunning[base] = running;
+        return;
+      }
+    }
+    if (DGID_TEMPLATE_UNIT_RE.test(unit)) {
+      mockDgidInstances[unit] = running;
+    }
+  };
+
+  const querySystemdUnitDetailed = async (unit: string) => {
+    if (!isAllowedSystemdUnit(unit)) {
+      throw new Error(`Unsupported systemd unit: ${unit}`);
+    }
+    const { stdout, stderr } = await execFileAsync(
+      'systemctl',
+      [
+        'show',
+        unit,
+        '--property=ActiveState,SubState,LoadState,UnitFileState,ActiveEnterTimestampMonotonic',
+        '--no-pager',
+      ],
+      { timeout: 5000 },
+    );
+    const raw = (stdout || stderr).trim();
+    const props: Record<string, string> = {};
+    for (const line of raw.split(/\r?\n/)) {
+      const idx = line.indexOf('=');
+      if (idx > 0) props[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    }
+    const activeState = (props.ActiveState || '').toLowerCase();
+    const subState = (props.SubState || '').toLowerCase();
+    const loadState = (props.LoadState || '').toLowerCase();
+    const unitFileState = (props.UnitFileState || '').toLowerCase();
+    const running = activeState === 'active';
+    const state = running
+      ? 'RUNNING'
+      : activeState === 'inactive' || activeState === 'deactivating' || activeState === 'failed'
+        ? 'STOPPED'
+        : 'UNKNOWN';
+    const installed = loadState !== 'not-found' && Boolean(loadState);
+    let enabledOnBoot: boolean | null = null;
+    if (unitFileState === 'enabled' || unitFileState === 'enabled-runtime' || unitFileState === 'static') {
+      enabledOnBoot = true;
+    } else if (unitFileState === 'disabled' || unitFileState === 'masked' || unitFileState === 'indirect') {
+      enabledOnBoot = false;
+    }
+    return {
+      running,
+      state,
+      subState: subState || null,
+      enabledOnBoot,
+      uptimeSeconds: null as number | null,
+      installed,
+    };
+  };
+
+  const buildServicesOverview = async () => {
+    const catalog = [...MANAGED_SERVICE_CATALOG];
+    try {
+      const dgidCfg = readDgidConfig();
+      for (const route of dgidCfg.routes) {
+        if (route.type === 'YSF2DMR' || route.type === 'YSF2P25' || route.type === 'YSF2NXDN') {
+          const unit = `multistar-${route.type.toLowerCase()}@${String(route.dgId).padStart(2, '0')}.service`;
+          if (isAllowedSystemdUnit(unit) && !catalog.some((c) => c.unit === unit)) {
+            catalog.push({
+              unit,
+              name: `${route.type} (DG-ID ${route.dgId})`,
+              category: 'bridge',
+              description: `Per-DG-ID ${route.type} bridge instance for slot ${route.dgId}`,
+              defaultBoot: false,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore if DGIdGateway.ini isn't present
+    }
+
+    const mockUptime = Math.max(0, Math.floor((Date.now() - mockStartedAt) / 1000));
+    const services = await Promise.all(
+      catalog.map(async (item) => {
+        if (MOCK_MODE) {
+          const running = getMockUnitRunning(item.unit);
+          return {
+            unit: item.unit,
+            name: item.name,
+            category: item.category,
+            description: item.description,
+            running,
+            state: running ? 'RUNNING' : 'STOPPED',
+            subState: running ? 'running' : 'dead',
+            enabledOnBoot: item.defaultBoot,
+            uptimeSeconds: running ? mockUptime : null,
+            installed: true,
+          };
+        }
+        try {
+          const details = await querySystemdUnitDetailed(item.unit);
+          return {
+            unit: item.unit,
+            name: item.name,
+            category: item.category,
+            description: item.description,
+            ...details,
+          };
+        } catch {
+          return {
+            unit: item.unit,
+            name: item.name,
+            category: item.category,
+            description: item.description,
+            running: false,
+            state: 'UNAVAILABLE',
+            subState: null,
+            enabledOnBoot: null,
+            uptimeSeconds: null,
+            installed: false,
+          };
+        }
+      }),
+    );
+
+    return {
+      hostname: os.hostname(),
+      platform: `${os.platform()} ${os.arch()}`,
+      hostUptimeSeconds: Math.floor(os.uptime()),
+      mockMode: MOCK_MODE,
+      services,
+    };
+  };
+
+  app.get('/api/services', async (_req: Request, res: Response) => {
+    res.json(await buildServicesOverview());
+  });
+
+  app.post('/api/services/:unit/:action', async (req: Request, res: Response) => {
+    const unit = String(req.params.unit || '').trim();
+    const action = String(req.params.action || '').trim().toLowerCase();
+    if (!ALLOWED_ACTIONS.has(action)) {
+      res.status(400).json({ detail: 'Unsupported action. Allowed: start, stop, restart.' });
+      return;
+    }
+    if (!isAllowedSystemdUnit(unit)) {
+      res.status(400).json({ detail: 'Unsupported systemd unit.' });
+      return;
+    }
+
+    try {
+      let mmdvmStatus: unknown = undefined;
+      if (unit === MMDVM_SERVICE) {
+        const result = await performLocalServiceAction(action as 'start' | 'stop' | 'restart');
+        mmdvmStatus = result.status;
+      } else if (MOCK_MODE) {
+        setMockUnitRunning(unit, action === 'start' || action === 'restart');
+        appendLogLineAndBroadcast(
+          `I: ${formatMmdvmTimestamp()} systemctl ${action} ${unit}: ok (MOCK_MODE)`,
+        );
+      } else {
+        await runSystemctlControl(action as 'start' | 'stop' | 'restart', unit);
+      }
+      const overview = await buildServicesOverview();
+      const past = action === 'start' ? 'started' : action === 'stop' ? 'stopped' : 'restarted';
+      res.json({
+        ok: true,
+        unit,
+        action,
+        message: `${unit} ${past} via systemd.`,
+        overview,
+        ...(mmdvmStatus ? { mmdvmStatus } : {}),
+      });
+    } catch (err) {
+      res.status(503).json({
+        detail: err instanceof Error ? err.message : `Failed to ${action} ${unit}`,
+      });
+    }
+  });
+
+  app.post('/api/system/power/:action', async (req: Request, res: Response) => {
+    const action = String(req.params.action || '').trim().toLowerCase();
+    const powerMap: Record<string, 'reboot' | 'poweroff'> = {
+      reboot: 'reboot',
+      shutdown: 'poweroff',
+    };
+    const sysVerb = powerMap[action];
+    if (!sysVerb) {
+      res.status(400).json({ detail: 'Unsupported power action. Allowed: reboot, shutdown.' });
+      return;
+    }
+    if (!req.body || req.body.confirm !== true) {
+      res.status(400).json({ detail: 'Explicit confirmation is required for host power actions.' });
+      return;
+    }
+
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(
+        `M: ${formatMmdvmTimestamp()} Host ${action} requested via systemctl ${sysVerb} (MOCK_MODE simulated)`,
+      );
+      res.json({
+        ok: true,
+        action,
+        simulated: true,
+        message: `Simulated host ${action} (Mock Mode). On a Raspberry Pi / Linux host this runs systemctl ${sysVerb}.`,
+      });
+      return;
+    }
+
+    const isRoot = typeof process.geteuid === 'function' && process.geteuid() === 0;
+    if (!isRoot) {
+      try {
+        await execFileAsync('sudo', ['-n', '-l', '/usr/bin/systemctl', sysVerb], { timeout: 5000 });
+      } catch {
+        res.status(403).json({
+          detail: `Passwordless sudo for 'systemctl ${sysVerb}' is not configured yet. Click GitHub Update or re-run install.sh.`,
+        });
+        return;
+      }
+    }
+
+    setTimeout(() => {
+      const cmd = isRoot ? '/usr/bin/systemctl' : 'sudo';
+      const args = isRoot ? [sysVerb] : ['-n', '/usr/bin/systemctl', sysVerb];
+      void execFileAsync(cmd, args, { timeout: 15_000 }).catch(() => undefined);
+    }, 1200);
+
+    res.json({
+      ok: true,
+      action,
+      simulated: false,
+      message:
+        action === 'reboot'
+          ? 'Host reboot initiated. The dashboard will reconnect once the system finishes booting.'
+          : 'Host shutdown initiated. Wait for activity LEDs to stop before disconnecting power.',
+    });
+  });
+
   // 8. Safe allowlisted inspection of MultiStarConsole installer, systemd, config & backend source files
   app.get('/api/project-files', (_req: Request, res: Response) => {
     const files: Array<{ key: string; label: string; language: string; content: string }> = [];

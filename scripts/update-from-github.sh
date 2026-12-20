@@ -225,6 +225,21 @@ EOF
   fi
   rm -f "${SUDO_YSF_TMP}"
 fi
+if ! grep -q "systemctl poweroff" /etc/sudoers.d/multistarconsole 2>/dev/null; then
+  SUDO_PWR_TMP="$(mktemp)"
+  cat > "${SUDO_PWR_TMP}" <<'EOF'
+Cmnd_Alias MULTISTARCONSOLE_POWER = \
+  /usr/bin/systemctl reboot, \
+  /usr/bin/systemctl poweroff, \
+  /bin/systemctl reboot, \
+  /bin/systemctl poweroff
+multistarconsole ALL=(root) NOPASSWD: MULTISTARCONSOLE_POWER
+EOF
+  if visudo -cf "${SUDO_PWR_TMP}" >/dev/null 2>&1; then
+    install -m 0440 -o root -g root "${SUDO_PWR_TMP}" /etc/sudoers.d/multistarconsole-power
+  fi
+  rm -f "${SUDO_PWR_TMP}"
+fi
 systemctl daemon-reload
 # Do not auto-start YSFGateway, P25Gateway, or NXDNGateway on boot; keep DGIdGateway & YSFParrot enabled
 systemctl disable --now ysfgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true

@@ -27,6 +27,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -193,6 +194,11 @@ class RuntimeState:
             "dgidgateway": True,
         }
         self.mock_dgid_instances: dict[str, bool] = {}
+        self.mock_extra_services: dict[str, bool] = {
+            "p25gateway.service": False,
+            "nxdngateway.service": False,
+            "multistarconsole-oled.service": True,
+        }
         self.connection_updated_at: dict[str, Optional[str]] = {m: None for m in ALLOWED_DIGITAL_MODES}
 
 
@@ -3500,6 +3506,431 @@ async def api_control_ysf_service(service: str, action: str):
         "ok": True,
         "message": f"{unit} {act} completed.",
         "data": _build_ysf_services_payload(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Service Manager & Host Power Controls (Setup -> Service)
+# ---------------------------------------------------------------------------
+MANAGED_SERVICE_CATALOG: list[dict] = [
+    {
+        "unit": "mmdvmhost.service",
+        "name": "MMDVMHost",
+        "category": "core",
+        "description": "Multi-mode digital voice modem host daemon",
+        "defaultBoot": True,
+    },
+    {
+        "unit": "dgidgateway.service",
+        "name": "DGIdGateway",
+        "category": "gateway",
+        "description": "Yaesu System Fusion DG-ID multi-route gateway",
+        "defaultBoot": True,
+    },
+    {
+        "unit": "ysfparrot.service",
+        "name": "YSFParrot",
+        "category": "gateway",
+        "description": "Local YSF echo and audio test reflector",
+        "defaultBoot": True,
+    },
+    {
+        "unit": "ysfgateway.service",
+        "name": "YSFGateway",
+        "category": "gateway",
+        "description": "Legacy YSF reflector gateway (disabled on boot)",
+        "defaultBoot": False,
+    },
+    {
+        "unit": "p25gateway.service",
+        "name": "P25Gateway",
+        "category": "gateway",
+        "description": "APCO Project 25 reflector gateway (disabled on boot)",
+        "defaultBoot": False,
+    },
+    {
+        "unit": "nxdngateway.service",
+        "name": "NXDNGateway",
+        "category": "gateway",
+        "description": "NXDN reflector gateway (disabled on boot)",
+        "defaultBoot": False,
+    },
+    {
+        "unit": "multistarconsole-oled.service",
+        "name": "OLED Display",
+        "category": "display",
+        "description": "I2C OLED station status display daemon",
+        "defaultBoot": True,
+    },
+    {
+        "unit": "ysf2dmr.service",
+        "name": "YSF2DMR",
+        "category": "bridge",
+        "description": "Global YSF to DMR cross-mode bridge",
+        "defaultBoot": False,
+    },
+    {
+        "unit": "dmr2ysf.service",
+        "name": "DMR2YSF",
+        "category": "bridge",
+        "description": "Global DMR to YSF cross-mode bridge",
+        "defaultBoot": False,
+    },
+    {
+        "unit": "ysf2p25.service",
+        "name": "YSF2P25",
+        "category": "bridge",
+        "description": "Global YSF to P25 cross-mode bridge",
+        "defaultBoot": False,
+    },
+    {
+        "unit": "ysf2nxdn.service",
+        "name": "YSF2NXDN",
+        "category": "bridge",
+        "description": "Global YSF to NXDN cross-mode bridge",
+        "defaultBoot": False,
+    },
+    {
+        "unit": "dmr2nxdn.service",
+        "name": "DMR2NXDN",
+        "category": "bridge",
+        "description": "Global DMR to NXDN cross-mode bridge",
+        "defaultBoot": False,
+    },
+]
+
+_POWER_ACTION_MAP: dict[str, str] = {
+    "reboot": "reboot",
+    "shutdown": "poweroff",
+}
+
+
+class HostPowerRequest(BaseModel):
+    confirm: bool = False
+
+
+def _read_host_uptime_seconds() -> int:
+    try:
+        raw = Path("/proc/uptime").read_text(encoding="utf-8").strip().split()[0]
+        return max(0, int(float(raw)))
+    except (OSError, ValueError, IndexError):
+        return max(0, int((datetime.now(timezone.utc) - state.mock_started_at).total_seconds()))
+
+
+def _query_systemd_unit_detailed(unit: str) -> dict:
+    if not _is_allowed_systemd_unit(unit):
+        raise HTTPException(status_code=400, detail="Unsupported systemd unit")
+
+    systemctl_bin = _resolve_systemctl_bin()
+    proc = subprocess.run(
+        [
+            systemctl_bin,
+            "show",
+            unit,
+            "--property=ActiveState,SubState,LoadState,UnitFileState,ActiveEnterTimestampMonotonic",
+            "--no-pager",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        shell=False,
+    )
+    raw = (proc.stdout or proc.stderr).strip()
+    props: dict[str, str] = {}
+    for line in raw.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+
+    active_state = props.get("ActiveState", "").lower()
+    sub_state = props.get("SubState", "").lower()
+    load_state = props.get("LoadState", "").lower()
+    unit_file_state = props.get("UnitFileState", "").lower()
+    running = active_state == "active"
+
+    if running:
+        status_label = "RUNNING"
+    elif active_state in {"inactive", "deactivating", "failed"}:
+        status_label = "STOPPED"
+    else:
+        status_label = "UNKNOWN"
+
+    uptime_secs: Optional[int] = None
+    if running:
+        try:
+            enter_us = int(props.get("ActiveEnterTimestampMonotonic", "0"))
+            if enter_us > 0:
+                uptime_secs = max(0, int(time.monotonic() - (enter_us / 1_000_000.0)))
+        except ValueError:
+            uptime_secs = None
+
+    installed = load_state != "not-found" and bool(load_state)
+    enabled_on_boot: Optional[bool] = None
+    if unit_file_state in {"enabled", "enabled-runtime", "static"}:
+        enabled_on_boot = True
+    elif unit_file_state in {"disabled", "masked", "indirect"}:
+        enabled_on_boot = False
+
+    return {
+        "running": running,
+        "state": status_label,
+        "subState": sub_state or None,
+        "enabledOnBoot": enabled_on_boot,
+        "uptimeSeconds": uptime_secs,
+        "installed": installed,
+    }
+
+
+def _get_mock_unit_running(unit: str) -> bool:
+    if unit == MMDVM_SERVICE:
+        return state.mock_running
+    if unit == "dgidgateway.service":
+        return bool(state.mock_ysf_services.get("dgidgateway", False))
+    if unit == "ysfparrot.service":
+        return bool(state.mock_ysf_services.get("ysfparrot", False))
+    if unit == "ysfgateway.service":
+        return bool(state.mock_ysf_services.get("ysfgateway", False))
+    if unit in state.mock_extra_services:
+        return bool(state.mock_extra_services[unit])
+    if unit.endswith(".service"):
+        base = unit[:-8]
+        if base in state.mock_bridges:
+            return bool(state.mock_bridges[base])
+    if DGID_TEMPLATE_UNIT_RE.match(unit):
+        return bool(state.mock_dgid_instances.get(unit, False))
+    return False
+
+
+def _set_mock_unit_running(unit: str, running: bool) -> None:
+    if unit == MMDVM_SERVICE:
+        state.mock_running = running
+        if running:
+            state.mock_started_at = datetime.now(timezone.utc)
+        else:
+            state.active_transmission = None
+        return
+    if unit == "dgidgateway.service":
+        state.mock_ysf_services["dgidgateway"] = running
+        return
+    if unit == "ysfparrot.service":
+        state.mock_ysf_services["ysfparrot"] = running
+        return
+    if unit == "ysfgateway.service":
+        state.mock_ysf_services["ysfgateway"] = running
+        return
+    if unit in state.mock_extra_services:
+        state.mock_extra_services[unit] = running
+        return
+    if unit.endswith(".service"):
+        base = unit[:-8]
+        if base in state.mock_bridges:
+            state.mock_bridges[base] = running
+            return
+    if DGID_TEMPLATE_UNIT_RE.match(unit):
+        state.mock_dgid_instances[unit] = running
+
+
+def _build_services_overview() -> dict:
+    catalog: list[dict] = list(MANAGED_SERVICE_CATALOG)
+
+    # Include any configured DG-ID cross-mode bridge instances dynamically
+    try:
+        dgid_cfg = ysf_services.parse_dgid_gateway_ini(_ensure_dgid_ini())
+        for route in dgid_cfg.get("routes", []):
+            rtype = str(route.get("type") or "")
+            if rtype in {"YSF2DMR", "YSF2P25", "YSF2NXDN"}:
+                dg_id = int(route.get("dgId", 0))
+                unit = f"multistar-{rtype.lower()}@{dg_id:02d}.service"
+                if _is_allowed_systemd_unit(unit) and not any(c["unit"] == unit for c in catalog):
+                    catalog.append(
+                        {
+                            "unit": unit,
+                            "name": f"{rtype} (DG-ID {dg_id})",
+                            "category": "bridge",
+                            "description": f"Per-DG-ID {rtype} bridge instance for slot {dg_id}",
+                            "defaultBoot": False,
+                        }
+                    )
+    except Exception:
+        pass
+
+    services: list[dict] = []
+    mock_uptime = max(0, int((datetime.now(timezone.utc) - state.mock_started_at).total_seconds()))
+
+    for item in catalog:
+        unit = item["unit"]
+        if MOCK_MODE:
+            running = _get_mock_unit_running(unit)
+            services.append(
+                {
+                    "unit": unit,
+                    "name": item["name"],
+                    "category": item["category"],
+                    "description": item["description"],
+                    "running": running,
+                    "state": "RUNNING" if running else "STOPPED",
+                    "subState": "running" if running else "dead",
+                    "enabledOnBoot": bool(item.get("defaultBoot", False)),
+                    "uptimeSeconds": mock_uptime if running else None,
+                    "installed": True,
+                }
+            )
+        else:
+            try:
+                details = _query_systemd_unit_detailed(unit)
+                services.append(
+                    {
+                        "unit": unit,
+                        "name": item["name"],
+                        "category": item["category"],
+                        "description": item["description"],
+                        **details,
+                    }
+                )
+            except FileNotFoundError:
+                services.append(
+                    {
+                        "unit": unit,
+                        "name": item["name"],
+                        "category": item["category"],
+                        "description": item["description"],
+                        "running": False,
+                        "state": "UNAVAILABLE",
+                        "subState": None,
+                        "enabledOnBoot": None,
+                        "uptimeSeconds": None,
+                        "installed": False,
+                    }
+                )
+            except Exception:
+                services.append(
+                    {
+                        "unit": unit,
+                        "name": item["name"],
+                        "category": item["category"],
+                        "description": item["description"],
+                        "running": False,
+                        "state": "UNKNOWN",
+                        "subState": None,
+                        "enabledOnBoot": None,
+                        "uptimeSeconds": None,
+                        "installed": False,
+                    }
+                )
+
+    return {
+        "hostname": socket.gethostname(),
+        "platform": f"{platform.system()} {platform.machine()}",
+        "hostUptimeSeconds": _read_host_uptime_seconds(),
+        "mockMode": MOCK_MODE,
+        "services": services,
+    }
+
+
+@app.get("/api/services")
+async def api_list_services():
+    return await asyncio.to_thread(_build_services_overview)
+
+
+@app.post("/api/services/{unit}/{action}")
+async def api_control_managed_service(unit: str, action: str):
+    clean_unit = unit.strip()
+    act = action.strip().lower()
+    if act not in ALLOWED_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported action. Allowed: start, stop, restart.")
+    if not _is_allowed_systemd_unit(clean_unit):
+        raise HTTPException(status_code=400, detail="Unsupported systemd unit.")
+
+    mmdvm_status = None
+    if clean_unit == MMDVM_SERVICE:
+        res = run_service_action(act)  # type: ignore[arg-type]
+        mmdvm_status = res.get("status")
+    elif MOCK_MODE:
+        _set_mock_unit_running(clean_unit, act in {"start", "restart"})
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
+        append_log_line(f"I: {ts} systemctl {act} {clean_unit}: ok (MOCK_MODE)")
+    else:
+        if clean_unit == "ysfparrot.service" and act in {"start", "restart"} and not os.access("/usr/local/bin/YSFParrot", os.X_OK):
+            raise HTTPException(status_code=409, detail="YSFParrot binary is not installed at /usr/local/bin/YSFParrot.")
+        if clean_unit == "dgidgateway.service" and act in {"start", "restart"} and not os.access("/usr/local/bin/DGIdGateway", os.X_OK):
+            raise HTTPException(status_code=409, detail="DGIdGateway binary is not installed at /usr/local/bin/DGIdGateway.")
+        await asyncio.to_thread(_run_systemctl_control, act, clean_unit)  # type: ignore[arg-type]
+
+    overview = await asyncio.to_thread(_build_services_overview)
+    past = "started" if act == "start" else "stopped" if act == "stop" else "restarted"
+    payload: dict = {
+        "ok": True,
+        "unit": clean_unit,
+        "action": act,
+        "message": f"{clean_unit} {past} via systemd.",
+        "overview": overview,
+    }
+    if mmdvm_status is not None:
+        payload["mmdvmStatus"] = mmdvm_status
+    return payload
+
+
+@app.post("/api/system/power/{action}")
+async def api_system_power(action: str, body: HostPowerRequest):
+    act = action.strip().lower()
+    if act not in _POWER_ACTION_MAP:
+        raise HTTPException(status_code=400, detail="Unsupported power action. Allowed: reboot, shutdown.")
+    if not body.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation is required for host power actions.")
+
+    sys_verb = _POWER_ACTION_MAP[act]
+
+    if MOCK_MODE:
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
+        append_log_line(f"M: {ts} Host {act} requested via systemctl {sys_verb} (MOCK_MODE simulated)")
+        return {
+            "ok": True,
+            "action": act,
+            "simulated": True,
+            "message": f"Simulated host {act} (Mock Mode). On a Raspberry Pi / Linux host this runs systemctl {sys_verb}.",
+        }
+
+    systemctl_bin = _resolve_systemctl_bin()
+    if not os.path.exists(systemctl_bin):
+        raise HTTPException(status_code=503, detail="systemctl binary not found on this host.")
+
+    is_root = os.geteuid() == 0
+    if not is_root:
+        check_proc = subprocess.run(
+            ["sudo", "-n", "-l", systemctl_bin, sys_verb],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            shell=False,
+        )
+        if check_proc.returncode != 0:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"Passwordless sudo for 'systemctl {sys_verb}' is not configured yet. "
+                    "Click GitHub Update or re-run install.sh to update /etc/sudoers.d/multistarconsole."
+                ),
+            )
+
+    cmd = [systemctl_bin, sys_verb] if is_root else ["sudo", "-n", systemctl_bin, sys_verb]
+
+    def _delayed_power() -> None:
+        time.sleep(1.2)
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, timeout=15, shell=False)
+        except Exception:
+            pass
+
+    threading.Thread(target=_delayed_power, daemon=True).start()
+    return {
+        "ok": True,
+        "action": act,
+        "simulated": False,
+        "message": (
+            "Host reboot initiated. The dashboard will reconnect once the system finishes booting."
+            if act == "reboot"
+            else "Host shutdown initiated. Wait for activity LEDs to stop before disconnecting power."
+        ),
     }
 
 

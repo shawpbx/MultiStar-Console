@@ -11,6 +11,7 @@ import {
   Play,
   Radio,
   RotateCw,
+  Server,
   Settings2,
   Sliders,
   Square,
@@ -51,12 +52,13 @@ const PRIMARY_NAV_ITEMS: Array<{ id: 'live' | 'dgid' | 'crossmode' | 'beacon' | 
 
 const SETUP_NAV_ITEMS: Array<{ id: SetupSubTab; label: string; icon: typeof Sliders }> = [
   { id: 'config', label: 'Configuration', icon: Sliders },
+  { id: 'service', label: 'Service', icon: Server },
   { id: 'logs', label: 'Raw Log', icon: Terminal },
   { id: 'install', label: 'Install & System', icon: FileCode2 },
 ];
 
 function isSetupTab(tab: NavTab): tab is SetupSubTab {
-  return tab === 'config' || tab === 'logs' || tab === 'install';
+  return tab === 'config' || tab === 'service' || tab === 'logs' || tab === 'install';
 }
 
 function formatUptime(seconds?: number): string {
