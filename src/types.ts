@@ -2,7 +2,7 @@ export type ModeGroup = 'DMR' | 'YSF' | 'D-Star' | 'P25' | 'NXDN';
 
 export type DigitalModeId = 'dmr' | 'ysf' | 'dstar' | 'p25' | 'nxdn';
 
-export type SetupSubTab = 'config' | 'logs' | 'install';
+export type SetupSubTab = 'config' | 'ysfservices' | 'logs' | 'install';
 
 export type NavTab = 'live' | 'crossmode' | 'beacon' | 'fleet' | SetupSubTab;
 
@@ -434,5 +434,65 @@ export interface FleetStatusResponse {
   };
   agent: AgentClientState;
   auditLog: FleetAuditEntry[];
+}
+
+// ---------------------------------------------------------------------------
+// YSFParrot & DGIdGateway Services Types
+// ---------------------------------------------------------------------------
+export type YsfRoutingMode = 'ysfgateway' | 'dgidgateway';
+
+export type DgidRouteType = 'Gateway' | 'Parrot' | 'YSF' | 'FCS' | 'IMRS';
+
+export interface DgidRoute {
+  dgId: number;
+  type: DgidRouteType;
+  static: boolean;
+  address: string;
+  port: number;
+  local: number;
+  rfHangTime: number;
+  netHangTime: number;
+  debug: boolean;
+  comment: string;
+}
+
+export interface YsfServicesResponse {
+  routingMode: YsfRoutingMode;
+  ysfParrot: {
+    service: string;
+    port: number;
+    running: boolean;
+    state: string;
+    binaryInstalled: boolean;
+  };
+  ysfGateway: {
+    service: string;
+    rptPort: number;
+    localPort: number;
+    parrotPort: number;
+    running: boolean;
+    state: string;
+  };
+  dgIdGateway: {
+    service: string;
+    running: boolean;
+    state: string;
+    binaryInstalled: boolean;
+    iniPath: string;
+    callsign: string;
+    suffix: string;
+    id: number;
+    rptAddress: string;
+    rptPort: number;
+    localAddress: string;
+    localPort: number;
+    rfHangTime: number;
+    netHangTime: number;
+    bleep: boolean;
+    debug: boolean;
+    routes: DgidRoute[];
+    rawIni: string;
+  };
+  mockMode: boolean;
 }
 

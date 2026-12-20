@@ -43,6 +43,15 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.lan_beacon import PythonLanBeaconService
 from backend.mmdvm_parser import HeardEntry, parse_mmdvm_line
+from backend.ysf_services import (
+    apply_ysf_routing_mode,
+    detect_ysf_routing_mode,
+    read_dgid_gateway_config,
+    read_ysf_parrot_port,
+    read_ysfgateway_ports,
+    write_dgid_gateway_config,
+    write_ysf_parrot_port,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MOCK_MODE = os.getenv("MOCK_MODE", "true").lower() in {"1", "true", "yes", "on"}
@@ -70,6 +79,8 @@ ALLOWED_SYSTEMD_UNITS = {
     "mmdvmhost.service",
     "multistarconsole-oled.service",
     "ysfgateway.service",
+    "ysfparrot.service",
+    "dgidgateway.service",
     "p25gateway.service",
     "nxdngateway.service",
     "ysf2dmr.service",
@@ -89,16 +100,20 @@ INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("systemd/multistarconsole-oled.service", "ini", "systemd/multistarconsole-oled.service"),
     ("systemd/mmdvmhost.service", "ini", "systemd/mmdvmhost.service"),
     ("systemd/ysfgateway.service", "ini", "systemd/ysfgateway.service"),
+    ("systemd/ysfparrot.service", "ini", "systemd/ysfparrot.service"),
+    ("systemd/dgidgateway.service", "ini", "systemd/dgidgateway.service"),
     ("systemd/p25gateway.service", "ini", "systemd/p25gateway.service"),
     ("systemd/nxdngateway.service", "ini", "systemd/nxdngateway.service"),
     ("systemd/radio-beacon.service", "ini", "systemd/radio-beacon.service"),
     ("backend/lan_beacon.py", "python", "backend/lan_beacon.py"),
+    ("backend/ysf_services.py", "python", "backend/ysf_services.py"),
     ("beacon/beaconDaemon.ts", "typescript", "beacon/beaconDaemon.ts"),
     ("beacon/configParser.ts", "typescript", "beacon/configParser.ts"),
     ("beacon/conflictEngine.ts", "typescript", "beacon/conflictEngine.ts"),
     ("systemd/multistarconsole-mosquitto.conf", "text", "systemd/multistarconsole-mosquitto.conf"),
     ("config/MMDVM.ini", "ini", "config/MMDVM.ini"),
     ("config/YSFGateway.ini", "ini", "config/YSFGateway.ini"),
+    ("config/DGIdGateway.ini", "ini", "config/DGIdGateway.ini"),
     ("config/P25Gateway.ini", "ini", "config/P25Gateway.ini"),
     ("config/NXDNGateway.ini", "ini", "config/NXDNGateway.ini"),
     ("config/CrossMode.ini", "ini", "config/CrossMode.ini"),
@@ -146,6 +161,11 @@ class RuntimeState:
         self.mock_started_at: datetime = datetime.now(timezone.utc)
         self.active_transmission: Optional[dict] = None
         self.mock_bridges: dict[str, bool] = {b: False for b in ALLOWED_BRIDGES}
+        self.mock_ysf_services: dict[str, bool] = {
+            "ysfgateway": True,
+            "ysfparrot": True,
+            "dgidgateway": False,
+        }
         self.connection_updated_at: dict[str, Optional[str]] = {m: None for m in ALLOWED_DIGITAL_MODES}
 
 
@@ -593,28 +613,27 @@ def _patch_ini_file(
 
 
 def _sync_gateway_station_identity(payload: MmdvmConfigPayload) -> None:
-    """Keep YSFGateway, P25Gateway, and NXDNGateway station identity aligned with MMDVM.ini."""
+    """Keep YSFGateway, DGIdGateway, P25Gateway, and NXDNGateway station identity aligned with MMDVM.ini."""
     cfg_dir = MMDVM_INI_PATH.parent
-    _patch_ini_file(
-        cfg_dir / "YSFGateway.ini",
-        {
-            "General": {
-                "Callsign": payload.callsign,
-                "Suffix": payload.ysfSuffix,
-                "Id": str(payload.dmrId),
-            },
-            "Info": {
-                "RXFrequency": str(payload.rxFrequency),
-                "TXFrequency": str(payload.txFrequency),
-                "Power": str(payload.power),
-                "Latitude": f"{payload.latitude:.4f}",
-                "Longitude": f"{payload.longitude:.4f}",
-                "Height": str(payload.height),
-                "Name": payload.location,
-                "Description": payload.description,
-            },
+    ysf_identity = {
+        "General": {
+            "Callsign": payload.callsign,
+            "Suffix": payload.ysfSuffix,
+            "Id": str(payload.dmrId),
         },
-    )
+        "Info": {
+            "RXFrequency": str(payload.rxFrequency),
+            "TXFrequency": str(payload.txFrequency),
+            "Power": str(payload.power),
+            "Latitude": f"{payload.latitude:.4f}",
+            "Longitude": f"{payload.longitude:.4f}",
+            "Height": str(payload.height),
+            "Name": payload.location,
+            "Description": payload.description,
+        },
+    }
+    _patch_ini_file(cfg_dir / "YSFGateway.ini", ysf_identity)
+    _patch_ini_file(cfg_dir / "DGIdGateway.ini", ysf_identity)
     _patch_ini_file(cfg_dir / "P25Gateway.ini", {"General": {"Callsign": payload.callsign}})
     _patch_ini_file(cfg_dir / "NXDNGateway.ini", {"General": {"Callsign": payload.callsign}})
 
@@ -924,6 +943,11 @@ async def api_update_config(payload: MmdvmConfigPayload):
         for unit in ("multistarconsole-oled.service", "ysfgateway.service"):
             try:
                 _run_systemctl_control("restart", unit)
+            except Exception:
+                pass
+        if _is_unit_running_safe("dgidgateway.service"):
+            try:
+                _run_systemctl_control("restart", "dgidgateway.service")
             except Exception:
                 pass
     return {"ok": True, "config": read_config_dict()}
@@ -2956,6 +2980,192 @@ async def api_lan_beacon_delete_sim_one(instance_id: str):
 async def api_lan_beacon_delete_sim_all():
     snapshot = await asyncio.to_thread(lan_beacon.remove_simulated_peer, None)
     return {"ok": True, "snapshot": snapshot}
+
+
+# ---------------------------------------------------------------------------
+# YSFParrot & DGIdGateway Services and Routing Mode API
+# ---------------------------------------------------------------------------
+YSF_SERVICE_UNITS: dict[str, str] = {
+    "ysfgateway": "ysfgateway.service",
+    "ysfparrot": "ysfparrot.service",
+    "dgidgateway": "dgidgateway.service",
+}
+
+
+def _query_ysf_service_state(service_key: str) -> tuple[bool, str]:
+    if MOCK_MODE:
+        running = bool(state.mock_ysf_services.get(service_key, False))
+        return running, ("RUNNING" if running else "STOPPED")
+    unit = YSF_SERVICE_UNITS[service_key]
+    try:
+        running, label, _, _ = _query_systemd_unit(unit)
+        return running, label
+    except (FileNotFoundError, HTTPException):
+        return False, "UNAVAILABLE"
+
+
+def _build_ysf_services_payload() -> dict[str, Any]:
+    cfg_dir = MMDVM_INI_PATH.parent
+    dgid_cfg = read_dgid_gateway_config(cfg_dir)
+    ysf_ports = read_ysfgateway_ports(cfg_dir)
+    parrot_port = read_ysf_parrot_port(cfg_dir)
+
+    gw_running, gw_state = _query_ysf_service_state("ysfgateway")
+    parrot_running, parrot_state = _query_ysf_service_state("ysfparrot")
+    dgid_running, dgid_state = _query_ysf_service_state("dgidgateway")
+
+    routing_mode = detect_ysf_routing_mode(cfg_dir, dgid_running)
+    parrot_bin = True if MOCK_MODE else os.access("/usr/local/bin/YSFParrot", os.X_OK)
+    dgid_bin = True if MOCK_MODE else os.access("/usr/local/bin/DGIdGateway", os.X_OK)
+
+    return {
+        "routingMode": routing_mode,
+        "ysfParrot": {
+            "service": "ysfparrot.service",
+            "port": parrot_port,
+            "running": parrot_running,
+            "state": parrot_state,
+            "binaryInstalled": parrot_bin,
+        },
+        "ysfGateway": {
+            "service": "ysfgateway.service",
+            "rptPort": ysf_ports["rptPort"],
+            "localPort": ysf_ports["localPort"],
+            "parrotPort": ysf_ports["parrotPort"],
+            "running": gw_running,
+            "state": gw_state,
+        },
+        "dgIdGateway": {
+            **dgid_cfg,
+            "service": "dgidgateway.service",
+            "running": dgid_running,
+            "state": dgid_state,
+            "binaryInstalled": dgid_bin,
+        },
+        "mockMode": MOCK_MODE,
+    }
+
+
+@app.get("/api/ysf-services")
+async def api_get_ysf_services():
+    return _build_ysf_services_payload()
+
+
+@app.put("/api/ysf-services/config")
+async def api_update_ysf_services_config(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+
+    cfg_dir = MMDVM_INI_PATH.parent
+    parrot_port = body.get("parrotPort")
+    restart_services = bool(body.get("restartServices", True))
+
+    try:
+        if parrot_port is not None:
+            write_ysf_parrot_port(cfg_dir, int(parrot_port))
+
+        dgid_payload = body.get("dgIdGateway")
+        if isinstance(dgid_payload, dict):
+            # Keep local Parrot route in sync if the operator changed parrotPort
+            if parrot_port is not None and isinstance(dgid_payload.get("routes"), list):
+                for route in dgid_payload["routes"]:
+                    if (
+                        isinstance(route, dict)
+                        and route.get("type") == "Parrot"
+                        and str(route.get("address", "")).strip() in {"127.0.0.1", "localhost"}
+                    ):
+                        route["port"] = int(parrot_port)
+            write_dgid_gateway_config(cfg_dir, dgid_payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Re-apply current routing mode ports in case DG-ID 0 Gateway ports changed
+    dgid_running, _ = _query_ysf_service_state("dgidgateway")
+    current_mode = detect_ysf_routing_mode(cfg_dir, dgid_running)
+    if current_mode == "dgidgateway":
+        apply_ysf_routing_mode(cfg_dir, "dgidgateway")
+
+    if restart_services and not MOCK_MODE:
+        for key, unit in YSF_SERVICE_UNITS.items():
+            running, _ = _query_ysf_service_state(key)
+            if running:
+                _restart_unit_if_available(unit)
+
+    return {
+        "ok": True,
+        "message": "Saved YSFParrot and DGIdGateway settings.",
+        "data": _build_ysf_services_payload(),
+    }
+
+
+@app.post("/api/ysf-services/routing-mode")
+async def api_set_ysf_routing_mode(request: Request):
+    body = await request.json()
+    mode = str((body or {}).get("mode") or "").strip().lower()
+    if mode not in {"ysfgateway", "dgidgateway"}:
+        raise HTTPException(status_code=400, detail="mode must be 'ysfgateway' or 'dgidgateway'.")
+
+    cfg_dir = MMDVM_INI_PATH.parent
+    ports = apply_ysf_routing_mode(cfg_dir, mode)  # type: ignore[arg-type]
+
+    if MOCK_MODE:
+        state.mock_ysf_services["ysfgateway"] = True
+        state.mock_ysf_services["dgidgateway"] = mode == "dgidgateway"
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
+        append_log_line(
+            f"I: {ts} YSF routing mode set to {mode} (YSFGateway {ports['ysfRptPort']}/{ports['ysfLocalPort']}) [MOCK_MODE]"
+        )
+    else:
+        if mode == "dgidgateway":
+            if not os.access("/usr/local/bin/DGIdGateway", os.X_OK):
+                raise HTTPException(
+                    status_code=409,
+                    detail="DGIdGateway binary (/usr/local/bin/DGIdGateway) is not installed yet. Run GitHub Update or install.sh first.",
+                )
+            _restart_unit_if_available("ysfgateway.service")
+            _run_systemctl_control("restart", "dgidgateway.service")
+        else:
+            try:
+                _run_systemctl_control("stop", "dgidgateway.service")
+            except Exception:
+                pass
+            _restart_unit_if_available("ysfgateway.service")
+
+    msg = (
+        f"Switched to DGIdGateway front-end (DG-ID 0 → YSFGateway on UDP {ports['ysfLocalPort']}/{ports['ysfRptPort']})."
+        if mode == "dgidgateway"
+        else "Switched to direct YSFGateway mode (MMDVMHost ↔ YSFGateway on UDP 3200/4200)."
+    )
+    return {"ok": True, "message": msg, "data": _build_ysf_services_payload()}
+
+
+@app.post("/api/ysf-services/{service}/{action}")
+async def api_control_ysf_service(service: str, action: str):
+    key = service.strip().lower()
+    act = action.strip().lower()
+    if key not in YSF_SERVICE_UNITS:
+        raise HTTPException(status_code=400, detail="Unsupported YSF service.")
+    if act not in ALLOWED_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported action.")
+
+    unit = YSF_SERVICE_UNITS[key]
+    if MOCK_MODE:
+        state.mock_ysf_services[key] = act in {"start", "restart"}
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
+        append_log_line(f"I: {ts} systemctl {act} {unit}: ok (MOCK_MODE)")
+    else:
+        if key == "ysfparrot" and act in {"start", "restart"} and not os.access("/usr/local/bin/YSFParrot", os.X_OK):
+            raise HTTPException(status_code=409, detail="YSFParrot binary is not installed at /usr/local/bin/YSFParrot.")
+        if key == "dgidgateway" and act in {"start", "restart"} and not os.access("/usr/local/bin/DGIdGateway", os.X_OK):
+            raise HTTPException(status_code=409, detail="DGIdGateway binary is not installed at /usr/local/bin/DGIdGateway.")
+        _run_systemctl_control(act, unit)  # type: ignore[arg-type]
+
+    return {
+        "ok": True,
+        "message": f"{unit} {act} completed.",
+        "data": _build_ysf_services_payload(),
+    }
 
 
 @app.get("/api/project-files")

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { FileCode2, Sliders, Terminal } from 'lucide-react';
+import { FileCode2, GitBranch, Sliders, Terminal } from 'lucide-react';
 import { ArchitectureView } from './components/ArchitectureView';
 import { ConfigEditorView } from './components/ConfigEditorView';
 import { CrossModeView } from './components/CrossModeView';
@@ -9,6 +9,7 @@ import { LiveActivityView } from './components/LiveActivityView';
 import { RawLogView } from './components/RawLogView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { YsfServicesView } from './components/YsfServicesView';
 import type {
   ConnectionsResponse,
   CrossModeBridgeId,
@@ -32,6 +33,7 @@ interface ToastMessage {
 
 const SETUP_SUB_TABS: Array<{ id: SetupSubTab; label: string; icon: typeof Sliders }> = [
   { id: 'config', label: 'Configuration', icon: Sliders },
+  { id: 'ysfservices', label: 'YSF Services', icon: GitBranch },
   { id: 'logs', label: 'Raw Log', icon: Terminal },
   { id: 'install', label: 'Install & System', icon: FileCode2 },
 ];
@@ -409,7 +411,8 @@ export default function App() {
     }
   };
 
-  const isSetupView = activeTab === 'config' || activeTab === 'logs' || activeTab === 'install';
+  const isSetupView =
+    activeTab === 'config' || activeTab === 'ysfservices' || activeTab === 'logs' || activeTab === 'install';
 
   if (isStandaloneBeacon) {
     return <FleetStatusPage standalone onNotify={pushToast} />;
@@ -521,6 +524,8 @@ export default function App() {
               onSaveConfig={handleSaveConfig}
             />
           )}
+
+          {activeTab === 'ysfservices' && <YsfServicesView onNotify={pushToast} />}
 
           {activeTab === 'crossmode' && (
             <CrossModeView

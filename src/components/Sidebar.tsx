@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Download,
   FileCode2,
+  GitBranch,
   Network,
   Play,
   Radio,
@@ -49,12 +50,13 @@ const PRIMARY_NAV_ITEMS: Array<{ id: 'live' | 'crossmode' | 'beacon' | 'fleet'; 
 
 const SETUP_NAV_ITEMS: Array<{ id: SetupSubTab; label: string; icon: typeof Sliders }> = [
   { id: 'config', label: 'Configuration', icon: Sliders },
+  { id: 'ysfservices', label: 'YSF Services', icon: GitBranch },
   { id: 'logs', label: 'Raw Log', icon: Terminal },
   { id: 'install', label: 'Install & System', icon: FileCode2 },
 ];
 
 function isSetupTab(tab: NavTab): tab is SetupSubTab {
-  return tab === 'config' || tab === 'logs' || tab === 'install';
+  return tab === 'config' || tab === 'ysfservices' || tab === 'logs' || tab === 'install';
 }
 
 function formatUptime(seconds?: number): string {

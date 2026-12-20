@@ -9,6 +9,7 @@ interface TopBarProps {
 const TAB_LABELS: Record<NavTab, string> = {
   live: 'Live Activity',
   config: 'Configuration',
+  ysfservices: 'YSF Services',
   crossmode: 'Cross-Mode',
   beacon: 'LAN Beacon',
   fleet: 'Fleet Control',
@@ -16,7 +17,7 @@ const TAB_LABELS: Record<NavTab, string> = {
   install: 'Install & System',
 };
 
-const SETUP_TABS = new Set<NavTab>(['config', 'logs', 'install']);
+const SETUP_TABS = new Set<NavTab>(['config', 'ysfservices', 'logs', 'install']);
 
 export function TopBar({
   activeTab,

@@ -114,8 +114,38 @@ popd >/dev/null
 
 chown -R multistarconsole:mmdvm "${INSTALL_DIR}"
 
-write_state "updating" "systemd" "Updating systemd units and helper scripts..." "${NEW_COMMIT}"
-for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service p25gateway.service nxdngateway.service; do
+write_state "updating" "systemd" "Updating systemd units, YSF services, and helper scripts..." "${NEW_COMMIT}"
+
+# Build YSFParrot & DGIdGateway automatically if missing on an existing Pi install
+if [[ (! -x /usr/local/bin/YSFParrot || ! -x /usr/local/bin/DGIdGateway) ]] && command -v make >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1; then
+  write_state "updating" "building-ysf" "Compiling YSFParrot & DGIdGateway from g4klx/YSFClients..." "${NEW_COMMIT}"
+  YSF_JOBS=1
+  if [[ "${MEM_TOTAL_MB}" -ge 2048 ]]; then
+    YSF_JOBS="$(nproc 2>/dev/null || echo 2)"
+    [[ "${YSF_JOBS}" -gt 2 ]] && YSF_JOBS=2
+  fi
+  if git clone --depth 1 https://github.com/g4klx/YSFClients.git "${TMP_DIR}/YSFClients" >/dev/null 2>&1; then
+    if [[ ! -x /usr/local/bin/YSFParrot && -d "${TMP_DIR}/YSFClients/YSFParrot" ]]; then
+      make -C "${TMP_DIR}/YSFClients/YSFParrot" -j"${YSF_JOBS}" >/dev/null 2>&1 || make -C "${TMP_DIR}/YSFClients/YSFParrot" -j1 >/dev/null 2>&1 || true
+      if [[ -x "${TMP_DIR}/YSFClients/YSFParrot/YSFParrot" ]]; then
+        install -m 0755 "${TMP_DIR}/YSFClients/YSFParrot/YSFParrot" /usr/local/bin/YSFParrot
+      fi
+    fi
+    if [[ ! -x /usr/local/bin/DGIdGateway && -d "${TMP_DIR}/YSFClients/DGIdGateway" ]]; then
+      make -C "${TMP_DIR}/YSFClients/DGIdGateway" -j"${YSF_JOBS}" >/dev/null 2>&1 || make -C "${TMP_DIR}/YSFClients/DGIdGateway" -j1 >/dev/null 2>&1 || true
+      if [[ -x "${TMP_DIR}/YSFClients/DGIdGateway/DGIdGateway" ]]; then
+        install -m 0755 "${TMP_DIR}/YSFClients/DGIdGateway/DGIdGateway" /usr/local/bin/DGIdGateway
+      fi
+    fi
+  fi
+fi
+
+# Seed default DGIdGateway.ini if absent (never overwriting user edits)
+if [[ -d /etc/mmdvmhost && ! -f /etc/mmdvmhost/DGIdGateway.ini && -f "${INSTALL_DIR}/config/DGIdGateway.ini" ]]; then
+  install -m 0660 -o mmdvm -g mmdvm "${INSTALL_DIR}/config/DGIdGateway.ini" /etc/mmdvmhost/DGIdGateway.ini
+fi
+
+for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service; do
   if [[ -f "${INSTALL_DIR}/systemd/${unit}" ]]; then
     install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
   fi
@@ -131,12 +161,38 @@ if ! grep -q "/usr/local/sbin/multistarconsole-update" /etc/sudoers.d/multistarc
   fi
   rm -f "${SUDO_UPD_TMP}"
 fi
+if ! grep -q "ysfparrot.service" /etc/sudoers.d/multistarconsole 2>/dev/null; then
+  SUDO_YSF_TMP="$(mktemp)"
+  cat > "${SUDO_YSF_TMP}" <<'EOF'
+Cmnd_Alias MULTISTARCONSOLE_YSFSERVICES = \
+  /usr/bin/systemctl start ysfparrot.service, \
+  /usr/bin/systemctl stop ysfparrot.service, \
+  /usr/bin/systemctl restart ysfparrot.service, \
+  /usr/bin/systemctl start dgidgateway.service, \
+  /usr/bin/systemctl stop dgidgateway.service, \
+  /usr/bin/systemctl restart dgidgateway.service, \
+  /bin/systemctl start ysfparrot.service, \
+  /bin/systemctl stop ysfparrot.service, \
+  /bin/systemctl restart ysfparrot.service, \
+  /bin/systemctl start dgidgateway.service, \
+  /bin/systemctl stop dgidgateway.service, \
+  /bin/systemctl restart dgidgateway.service
+multistarconsole ALL=(root) NOPASSWD: MULTISTARCONSOLE_YSFSERVICES
+EOF
+  if visudo -cf "${SUDO_YSF_TMP}" >/dev/null 2>&1; then
+    install -m 0440 -o root -g root "${SUDO_YSF_TMP}" /etc/sudoers.d/multistarconsole-ysfservices
+  fi
+  rm -f "${SUDO_YSF_TMP}"
+fi
 systemctl daemon-reload
+if [[ -x /usr/local/bin/YSFParrot ]]; then
+  systemctl enable --now ysfparrot.service 2>/dev/null || true
+fi
 
 write_state "completed" "restarting" "Updated to ${NEW_COMMIT} (${NEW_SUBJECT}). Restarting dashboard..." "${NEW_COMMIT}"
 
 systemctl restart multistarconsole-oled.service 2>/dev/null || true
-for gw in ysfgateway.service p25gateway.service nxdngateway.service; do
+for gw in ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service; do
   if systemctl is-active --quiet "${gw}" 2>/dev/null; then
     systemctl restart "${gw}" 2>/dev/null || true
   fi

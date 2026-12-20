@@ -8,16 +8,20 @@ const DIRECTORY_TREE = `multistarconsole/
 │   ├── multistarconsole-web.service # FastAPI web dashboard (/opt/multistarconsole/venv, port 8000)
 │   ├── mmdvmhost.service            # MMDVMHost daemon (user mmdvm, dialout group, stdout log)
 │   ├── ysfgateway.service           # YSFGateway (System Fusion reflector gateway)
+│   ├── ysfparrot.service            # YSFParrot (Local System Fusion audio echo test server)
+│   ├── dgidgateway.service          # DGIdGateway (System Fusion DG-ID routing gateway)
 │   ├── p25gateway.service           # P25Gateway (APCO Project 25 gateway)
 │   ├── nxdngateway.service          # NXDNGateway (NXDN digital voice gateway)
 │   └── multistarconsole-mosquitto.conf # Loopback-only 127.0.0.1:1883 MQTT broker for g4klx daemons
 ├── backend/
 │   ├── main.py                      # FastAPI SSE log stream, INI APIs, USB scanner & systemctl
+│   ├── ysf_services.py              # YSFParrot & DGIdGateway INI + port-chaining manager
 │   ├── mmdvm_parser.py              # Standard MMDVM-YYYY-MM-DD.log voice header/end parser
 │   └── requirements.txt             # fastapi, uvicorn[standard], pydantic
 ├── config/
 │   ├── MMDVM.ini                    # Clean default MMDVMHost config (ZUMspot-USB + local MQTT)
 │   ├── YSFGateway.ini               # Clean default YSFGateway config (127.0.0.1:3200/4200)
+│   ├── DGIdGateway.ini              # Clean default DGIdGateway config (DG-ID 0 Gateway, DG-ID 1 Parrot)
 │   ├── P25Gateway.ini               # Clean default P25Gateway config (127.0.0.1:32010/42020)
 │   ├── NXDNGateway.ini              # Clean default NXDNGateway config (127.0.0.1:14020/14021)
 │   └── CrossMode.ini                # Clean default Cross-Mode bridges (all disabled)
@@ -74,7 +78,7 @@ export function ArchitectureView() {
               Native Linux Installation (Raspberry Pi 4/5 · Debian 12/13)
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Compiles MMDVMHost, YSFGateway, P25Gateway &amp; NXDNGateway natively · managed by systemd
+              Compiles MMDVMHost, YSFGateway, YSFParrot, DGIdGateway, P25Gateway &amp; NXDNGateway natively · managed by systemd
             </p>
           </div>
           <code className="font-mono text-xs text-cyan-300 bg-[#0B1018] px-2.5 py-1 rounded border border-[#1F2A3C] whitespace-nowrap">

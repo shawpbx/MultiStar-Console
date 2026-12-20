@@ -5,7 +5,7 @@
 #   - Debian 12 (Bookworm) & Debian 13 (Trixie) on amd64 / arm64 / armhf
 #
 # Installs & configures:
-#   - MMDVMHost, YSFGateway, P25Gateway, NXDNGateway (compiled from g4klx sources)
+#   - MMDVMHost, YSFGateway, YSFParrot, DGIdGateway, P25Gateway, NXDNGateway (compiled from g4klx sources)
 #   - Local loopback-only Mosquitto MQTT broker (127.0.0.1:1883)
 #   - MultiStarConsole FastAPI backend + Vite web dashboard in /opt/multistarconsole
 #   - Least-privilege system users (mmdvm, multistarconsole) + systemd services
@@ -376,10 +376,14 @@ git clone --depth 1 https://github.com/g4klx/MMDVMHost.git "${BUILD_DIR}/MMDVMHo
 build_make_target "${BUILD_DIR}/MMDVMHost"
 install_compiled_binary "${BUILD_DIR}/MMDVMHost" "MMDVMHost" "MMDVMHost" "MMDVM-Host"
 
-log "Building YSFGateway..."
+log "Building YSFGateway, YSFParrot, and DGIdGateway..."
 git clone --depth 1 https://github.com/g4klx/YSFClients.git "${BUILD_DIR}/YSFClients"
 build_make_target "${BUILD_DIR}/YSFClients/YSFGateway"
 install_compiled_binary "${BUILD_DIR}/YSFClients/YSFGateway" "YSFGateway" "YSFGateway" "YSF-Gateway"
+build_make_target "${BUILD_DIR}/YSFClients/YSFParrot"
+install_compiled_binary "${BUILD_DIR}/YSFClients/YSFParrot" "YSFParrot" "YSFParrot" "YSF-Parrot"
+build_make_target "${BUILD_DIR}/YSFClients/DGIdGateway"
+install_compiled_binary "${BUILD_DIR}/YSFClients/DGIdGateway" "DGIdGateway" "DGIdGateway" "DGId-Gateway"
 
 log "Building P25Gateway..."
 git clone --depth 1 https://github.com/g4klx/P25Clients.git "${BUILD_DIR}/P25Clients"
@@ -399,7 +403,7 @@ install -d -m 0770 -o mmdvm -g mmdvm "${CONFIG_DIR}"
 install -d -m 0775 -o mmdvm -g mmdvm "${LOG_DIR}"
 install -d -m 0755 /usr/local/share/p25gateway/Audio /usr/local/share/nxdngateway/Audio
 
-for cfg in MMDVM.ini YSFGateway.ini P25Gateway.ini NXDNGateway.ini CrossMode.ini; do
+for cfg in MMDVM.ini YSFGateway.ini DGIdGateway.ini P25Gateway.ini NXDNGateway.ini CrossMode.ini; do
   if [[ ! -f "${CONFIG_DIR}/${cfg}" ]]; then
     install -m 0660 -o mmdvm -g mmdvm "${SCRIPT_DIR}/config/${cfg}" "${CONFIG_DIR}/${cfg}"
   fi
@@ -489,7 +493,7 @@ if systemctl list-unit-files dockstar-web.service >/dev/null 2>&1; then
   rm -rf /etc/systemd/system/dockstar-web.service.d
 fi
 
-for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service p25gateway.service nxdngateway.service; do
+for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service; do
   install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
 
@@ -532,6 +536,12 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /usr/bin/systemctl start ysfgateway.service, \
   /usr/bin/systemctl stop ysfgateway.service, \
   /usr/bin/systemctl restart ysfgateway.service, \
+  /usr/bin/systemctl start ysfparrot.service, \
+  /usr/bin/systemctl stop ysfparrot.service, \
+  /usr/bin/systemctl restart ysfparrot.service, \
+  /usr/bin/systemctl start dgidgateway.service, \
+  /usr/bin/systemctl stop dgidgateway.service, \
+  /usr/bin/systemctl restart dgidgateway.service, \
   /usr/bin/systemctl start p25gateway.service, \
   /usr/bin/systemctl stop p25gateway.service, \
   /usr/bin/systemctl restart p25gateway.service, \
@@ -562,6 +572,12 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /bin/systemctl start ysfgateway.service, \
   /bin/systemctl stop ysfgateway.service, \
   /bin/systemctl restart ysfgateway.service, \
+  /bin/systemctl start ysfparrot.service, \
+  /bin/systemctl stop ysfparrot.service, \
+  /bin/systemctl restart ysfparrot.service, \
+  /bin/systemctl start dgidgateway.service, \
+  /bin/systemctl stop dgidgateway.service, \
+  /bin/systemctl restart dgidgateway.service, \
   /bin/systemctl start p25gateway.service, \
   /bin/systemctl stop p25gateway.service, \
   /bin/systemctl restart p25gateway.service, \
@@ -599,7 +615,9 @@ log "Enabling and starting systemd services..."
 systemctl daemon-reload
 systemctl enable --now multistarconsole-web.service
 systemctl enable --now multistarconsole-oled.service || true
-systemctl enable --now ysfgateway.service p25gateway.service nxdngateway.service
+systemctl enable --now ysfgateway.service ysfparrot.service p25gateway.service nxdngateway.service
+# dgidgateway.service is left stopped by default so UDP 4200 does not collide with ysfgateway.service;
+# switch to DGIdGateway routing mode in Setup -> YSF Services to chain DGIdGateway -> YSFGateway cleanly.
 systemctl enable --now mmdvmhost.service || true
 
 HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
@@ -621,7 +639,7 @@ cat <<EOF
    4. Enable your desired digital modes and click "Save & Restart MMDVMHost"
 
  Useful commands:
-   systemctl status multistarconsole-web multistarconsole-oled mmdvmhost ysfgateway p25gateway nxdngateway
+   systemctl status multistarconsole-web multistarconsole-oled mmdvmhost ysfgateway ysfparrot dgidgateway p25gateway nxdngateway
    journalctl -u mmdvmhost -f
    journalctl -u multistarconsole-oled -f
    tail -f ${LOG_DIR}/mmdvmhost-stdout.log
