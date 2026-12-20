@@ -546,6 +546,7 @@ function collectAllBoundPorts(
   instances: Record<number, StoredBridgeInstance>,
   parrotPort: number,
   routingMode: string,
+  ysfGatewayRunning?: boolean,
 ): { ledger: PortLedgerEntry[]; boundPorts: Set<number> } {
   const ledger: PortLedgerEntry[] = [];
   const add = (
@@ -601,6 +602,7 @@ function collectAllBoundPorts(
     add(getInt(mmdvm, 'NXDN Network', 'LocalPort', 14020), 'MMDVMHost', 'core', 'NXDN Network.LocalPort', 'bind', 'Native MMDVMHost NXDN loopback RX');
   }
 
+  const ysfActive = ysfGatewayRunning ?? routingMode === 'ysfgateway';
   const ysfLocal = getInt(ysf, 'General', 'LocalPort', 4200);
   const ysfRpt = getInt(ysf, 'General', 'RptPort', 3200);
   add(
@@ -610,11 +612,15 @@ function collectAllBoundPorts(
     'General.LocalPort',
     'bind',
     routingMode === 'dgidgateway' ? 'Chained behind DG-ID 0' : 'Direct MMDVMHost YSF front-end',
-    { pairWith: ysfRpt },
+    { pairWith: ysfRpt, active: ysfActive },
   );
-  add(getInt(ysf, 'Network', 'Port', 42000), 'YSFGateway', 'ysf', 'Network.Port', 'bind', 'YSF reflector outbound/inbound UDP socket');
+  add(getInt(ysf, 'Network', 'Port', 42000), 'YSFGateway', 'ysf', 'Network.Port', 'bind', 'YSF reflector outbound/inbound UDP socket', {
+    active: ysfActive,
+  });
   if (getBool(ysf, 'Remote Commands', 'Enable', false)) {
-    add(getInt(ysf, 'Remote Commands', 'Port', 6073), 'YSFGateway', 'ysf', 'Remote Commands.Port', 'bind', 'YSFGateway remote control socket');
+    add(getInt(ysf, 'Remote Commands', 'Port', 6073), 'YSFGateway', 'ysf', 'Remote Commands.Port', 'bind', 'YSFGateway remote control socket', {
+      active: ysfActive,
+    });
   }
 
   add(parrotPort, 'YSFParrot', 'parrot', 'YSFPARROT_PORT', 'bind', 'Local C4FM voice echo server');
@@ -696,8 +702,9 @@ export function buildPortBrokerSummary(
   instances: Record<number, StoredBridgeInstance>,
   parrotPort: number,
   routingMode: string,
+  ysfGatewayRunning?: boolean,
 ) {
-  const { ledger } = collectAllBoundPorts(cfgDir, routes, instances, parrotPort, routingMode);
+  const { ledger } = collectAllBoundPorts(cfgDir, routes, instances, parrotPort, routingMode, ysfGatewayRunning);
   const collisions: PortBrokerCollision[] = [];
 
   const byPort = new Map<number, PortLedgerEntry[]>();

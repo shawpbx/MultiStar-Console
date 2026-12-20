@@ -226,14 +226,19 @@ EOF
   rm -f "${SUDO_YSF_TMP}"
 fi
 systemctl daemon-reload
+# Do not auto-start YSFGateway, P25Gateway, or NXDNGateway on boot; keep DGIdGateway & YSFParrot enabled
+systemctl disable --now ysfgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true
 if [[ -x /usr/local/bin/YSFParrot ]]; then
   systemctl enable --now ysfparrot.service 2>/dev/null || true
+fi
+if [[ -x /usr/local/bin/DGIdGateway ]]; then
+  systemctl enable --now dgidgateway.service 2>/dev/null || true
 fi
 
 write_state "completed" "restarting" "Updated to ${NEW_COMMIT} (${NEW_SUBJECT}). Restarting dashboard..." "${NEW_COMMIT}"
 
 systemctl restart multistarconsole-oled.service 2>/dev/null || true
-for gw in ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service; do
+for gw in ysfparrot.service dgidgateway.service; do
   if systemctl is-active --quiet "${gw}" 2>/dev/null; then
     systemctl restart "${gw}" 2>/dev/null || true
   fi

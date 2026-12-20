@@ -3257,9 +3257,9 @@ async function startServer() {
     dgidgateway: 'dgidgateway.service',
   };
   const mockYsfServices: Record<string, boolean> = {
-    ysfgateway: true,
+    ysfgateway: false,
     ysfparrot: true,
-    dgidgateway: false,
+    dgidgateway: true,
   };
   const mockDgidInstances: Record<string, boolean> = {};
 
@@ -3492,7 +3492,7 @@ async function startServer() {
       }),
     );
 
-    const portBroker = buildPortBrokerSummary(cfgDir, dgidCfg.routes, instances, parrotPort, routingMode);
+    const portBroker = buildPortBrokerSummary(cfgDir, dgidCfg.routes, instances, parrotPort, routingMode, gwSt.running);
     const binaries = {
       ysfParrot: MOCK_MODE ? true : fs.existsSync('/usr/local/bin/YSFParrot'),
       dgIdGateway: MOCK_MODE ? true : fs.existsSync('/usr/local/bin/DGIdGateway'),
@@ -3724,15 +3724,19 @@ async function startServer() {
     }
 
     if (MOCK_MODE) {
-      mockYsfServices.ysfgateway = true;
       mockYsfServices.dgidgateway = mode === 'dgidgateway';
+      if (mode === 'ysfgateway') {
+        mockYsfServices.ysfgateway = true;
+      }
       const ts = new Date().toISOString().replace('T', ' ').slice(0, 23);
       appendLogLineAndBroadcast(
         `I: ${ts} YSF routing mode set to ${mode} (YSFGateway ${ysfRpt}/${ysfLocal}) [MOCK_MODE]`,
       );
     } else {
       if (mode === 'dgidgateway') {
-        await restartUnitIfAvailable('ysfgateway.service');
+        if (await isUnitRunningSafe('ysfgateway.service')) {
+          await restartUnitIfAvailable('ysfgateway.service');
+        }
         await runSystemctlControl('restart', 'dgidgateway.service');
       } else {
         try {

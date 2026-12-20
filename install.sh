@@ -647,9 +647,10 @@ log "Enabling and starting systemd services..."
 systemctl daemon-reload
 systemctl enable --now multistarconsole-web.service
 systemctl enable --now multistarconsole-oled.service || true
-systemctl enable --now ysfgateway.service ysfparrot.service p25gateway.service nxdngateway.service
-# dgidgateway.service is left stopped by default so UDP 4200 does not collide with ysfgateway.service;
-# switch to DGIdGateway routing mode in Setup -> YSF Services to chain DGIdGateway -> YSFGateway cleanly.
+# Do not auto-start YSFGateway, P25Gateway, or NXDNGateway on boot;
+# DGIdGateway and YSFParrot handle System Fusion routing and echo on boot.
+systemctl disable --now ysfgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true
+systemctl enable --now ysfparrot.service dgidgateway.service || true
 systemctl enable --now mmdvmhost.service || true
 
 HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"

@@ -417,33 +417,40 @@ export function LiveActivityView({
         </div>
       </section>
 
-      {/* Talkgroup & Reflector Connections for Each Digital Mode */}
-      <section className="border border-[#1F2A3C] bg-[#111722] rounded-lg overflow-hidden">
+      {/* Talkgroup & Reflector Connections (grayed out — direct gateways disabled on boot in favor of DG-ID) */}
+      <section
+        aria-disabled="true"
+        className="border border-[#1F2A3C] bg-[#111722] rounded-lg overflow-hidden opacity-45 grayscale select-none"
+      >
         <div className="px-5 py-3.5 border-b border-[#1F2A3C] flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold text-slate-100">Talkgroup &amp; Reflector Connections</h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Link or unlink a target talkgroup or reflector for each digital voice mode.
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-slate-300">Talkgroup &amp; Reflector Connections</h2>
+              <span className="text-[11px] font-mono text-slate-400">Disabled (DG-ID active)</span>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              YSFGateway, P25Gateway, and NXDNGateway do not auto-start on boot. Manage routing in the DG-ID tab.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap pointer-events-none">
             <span>{loadingConnections ? 'Loading…' : `${linkedCount} of 5 linked`}</span>
             <span className="text-slate-600" aria-hidden="true">
               ·
             </span>
             <button
               type="button"
-              disabled={updatingHosts}
+              disabled
               onClick={() => void handleUpdateHostFiles()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 font-sans text-xs font-medium rounded-md border border-[#243247] bg-[#0D131D] text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 font-sans text-xs font-medium rounded-md border border-[#243247] bg-[#0D131D] text-slate-400 cursor-not-allowed whitespace-nowrap shrink-0"
             >
-              <Database className={`h-3 w-3 text-cyan-400 ${updatingHosts ? 'animate-pulse' : ''}`} />
-              <span>{updatingHosts ? 'Updating Hosts…' : 'Update Host Files'}</span>
+              <Database className="h-3 w-3 text-slate-500" />
+              <span>Update Host Files</span>
             </button>
             <button
               type="button"
+              disabled
               onClick={onOpenConfig}
-              className="font-sans text-cyan-400 hover:text-cyan-300 underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 rounded"
+              className="font-sans text-slate-500 cursor-not-allowed rounded"
             >
               Mode Settings
             </button>
@@ -461,15 +468,16 @@ export function LiveActivityView({
             <span>{hostUpdateNotice.text}</span>
             <button
               type="button"
+              disabled
               onClick={() => setHostUpdateNotice(null)}
-              className="text-slate-400 hover:text-slate-200 text-[11px] font-medium shrink-0"
+              className="text-slate-400 text-[11px] font-medium shrink-0"
             >
               Dismiss
             </button>
           </div>
         )}
 
-        <div className="divide-y divide-[#1A2434]">
+        <fieldset disabled className="divide-y divide-[#1A2434] pointer-events-none">
           {DIGITAL_MODE_SPECS.map((spec) => {
             const conn = connections?.modes[spec.id];
             const enabledInConfig = isModeEnabledInConfig(spec.id);
@@ -482,7 +490,7 @@ export function LiveActivityView({
               <form
                 key={spec.id}
                 onSubmit={(e) => void handleConnectSubmit(e, spec.id)}
-                className="px-5 py-3 flex flex-col xl:flex-row xl:items-center gap-3 hover:bg-[#141C2A]/60 transition-colors duration-100"
+                className="px-5 py-3 flex flex-col xl:flex-row xl:items-center gap-3"
               >
                 {/* Column 1: Mode identity & current linked target */}
                 <div className="flex items-center justify-between xl:justify-start gap-4 xl:w-[270px] shrink-0">
@@ -535,11 +543,12 @@ export function LiveActivityView({
                           <button
                             key={slotNum}
                             type="button"
+                            disabled
                             onClick={() => setDmrSlot(slotNum)}
-                            className={`px-2 py-1 text-[11px] font-mono font-medium rounded transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                            className={`px-2 py-1 text-[11px] font-mono font-medium rounded whitespace-nowrap ${
                               dmrSlot === slotNum
-                                ? 'bg-[#1D283A] text-cyan-300'
-                                : 'text-slate-500 hover:text-slate-200'
+                                ? 'bg-[#1D283A] text-slate-300'
+                                : 'text-slate-500'
                             }`}
                           >
                             TS{slotNum}
@@ -550,6 +559,7 @@ export function LiveActivityView({
 
                     <input
                       type="text"
+                      disabled
                       inputMode={spec.inputMode}
                       value={currentValue}
                       onChange={(e) =>
@@ -560,7 +570,7 @@ export function LiveActivityView({
                       }
                       placeholder={spec.placeholder}
                       aria-label={`${spec.label} talkgroup or reflector`}
-                      className="flex-1 min-w-[150px] h-8 px-2.5 text-xs font-mono bg-[#0D131D] border border-[#1F2A3C] rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 transition-colors"
+                      className="flex-1 min-w-[150px] h-8 px-2.5 text-xs font-mono bg-[#0D131D] border border-[#1F2A3C] rounded-md text-slate-400 placeholder:text-slate-600 cursor-not-allowed"
                     />
                   </div>
 
@@ -570,17 +580,14 @@ export function LiveActivityView({
                       <button
                         key={preset.value}
                         type="button"
+                        disabled
                         onClick={() =>
                           setDraftTargets((prev) => ({
                             ...prev,
                             [spec.id]: preset.value,
                           }))
                         }
-                        className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
-                          currentValue.toUpperCase() === preset.value.toUpperCase()
-                            ? 'border-cyan-500/50 bg-[#162336] text-cyan-300'
-                            : 'border-[#1F2A3C] bg-[#0D131D] text-slate-400 hover:text-slate-200 hover:border-[#2C3B52]'
-                        }`}
+                        className="px-2 py-1 text-[11px] font-mono rounded border border-[#1F2A3C] bg-[#0D131D] text-slate-500 whitespace-nowrap shrink-0 cursor-not-allowed"
                       >
                         {preset.label}
                       </button>
@@ -592,8 +599,8 @@ export function LiveActivityView({
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="submit"
-                    disabled={isBusy || !currentValue.trim()}
-                    className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium rounded-md bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+                    disabled
+                    className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium rounded-md border border-[#243247] bg-[#131A26] text-slate-500 cursor-not-allowed whitespace-nowrap"
                   >
                     {isBusy ? (
                       <RotateCw className="h-3.5 w-3.5 animate-spin shrink-0" />
@@ -604,9 +611,9 @@ export function LiveActivityView({
                   </button>
                   <button
                     type="button"
-                    disabled={isBusy || !isLinked}
+                    disabled
                     onClick={() => void handleDisconnectClick(spec.id)}
-                    className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 text-xs font-medium rounded-md border border-[#243247] bg-[#131A26] text-slate-300 hover:text-rose-300 hover:border-rose-500/40 disabled:opacity-35 disabled:cursor-not-allowed transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+                    className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 text-xs font-medium rounded-md border border-[#243247] bg-[#131A26] text-slate-500 cursor-not-allowed whitespace-nowrap"
                   >
                     <Unlink className="h-3.5 w-3.5 shrink-0" />
                     <span>Unlink</span>
@@ -615,7 +622,7 @@ export function LiveActivityView({
               </form>
             );
           })}
-        </div>
+        </fieldset>
       </section>
 
       {/* Filter & Search Toolbar */}

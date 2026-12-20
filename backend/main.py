@@ -188,9 +188,9 @@ class RuntimeState:
         self.active_transmission: Optional[dict] = None
         self.mock_bridges: dict[str, bool] = {b: False for b in ALLOWED_BRIDGES}
         self.mock_ysf_services: dict[str, bool] = {
-            "ysfgateway": True,
+            "ysfgateway": False,
             "ysfparrot": True,
-            "dgidgateway": False,
+            "dgidgateway": True,
         }
         self.mock_dgid_instances: dict[str, bool] = {}
         self.connection_updated_at: dict[str, Optional[str]] = {m: None for m in ALLOWED_DIGITAL_MODES}
@@ -967,16 +967,16 @@ async def api_get_config():
 async def api_update_config(payload: MmdvmConfigPayload):
     write_config_preserving_comments(payload)
     if not MOCK_MODE:
-        for unit in ("multistarconsole-oled.service", "ysfgateway.service"):
-            try:
-                _run_systemctl_control("restart", unit)
-            except Exception:
-                pass
-        if _is_unit_running_safe("dgidgateway.service"):
-            try:
-                _run_systemctl_control("restart", "dgidgateway.service")
-            except Exception:
-                pass
+        try:
+            _run_systemctl_control("restart", "multistarconsole-oled.service")
+        except Exception:
+            pass
+        for unit in ("dgidgateway.service", "ysfgateway.service"):
+            if _is_unit_running_safe(unit):
+                try:
+                    _run_systemctl_control("restart", unit)
+                except Exception:
+                    pass
     return {"ok": True, "config": read_config_dict()}
 
 
@@ -3092,6 +3092,7 @@ def _build_ysf_services_payload() -> dict[str, Any]:
         instances,
         parrot_port,
         routing_mode,
+        ysf_gateway_running=gw_running,
     )
 
     return {
@@ -3237,8 +3238,9 @@ async def api_set_ysf_routing_mode(request: Request):
     ports = apply_ysf_routing_mode(cfg_dir, mode)  # type: ignore[arg-type]
 
     if MOCK_MODE:
-        state.mock_ysf_services["ysfgateway"] = True
         state.mock_ysf_services["dgidgateway"] = mode == "dgidgateway"
+        if mode == "ysfgateway":
+            state.mock_ysf_services["ysfgateway"] = True
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
         append_log_line(
             f"I: {ts} YSF routing mode set to {mode} (YSFGateway {ports['ysfRptPort']}/{ports['ysfLocalPort']}) [MOCK_MODE]"
@@ -3250,7 +3252,8 @@ async def api_set_ysf_routing_mode(request: Request):
                     status_code=409,
                     detail="DGIdGateway binary (/usr/local/bin/DGIdGateway) is not installed yet. Run GitHub Update or install.sh first.",
                 )
-            _restart_unit_if_available("ysfgateway.service")
+            if _is_unit_running_safe("ysfgateway.service"):
+                _restart_unit_if_available("ysfgateway.service")
             _run_systemctl_control("restart", "dgidgateway.service")
         else:
             try:

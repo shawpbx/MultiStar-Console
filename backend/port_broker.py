@@ -501,6 +501,7 @@ def _collect_all_bound_ports(
     instances: dict[int, dict[str, Any]],
     parrot_port: int,
     routing_mode: str,
+    ysf_gateway_running: bool | None = None,
 ) -> tuple[list[dict[str, Any]], set[int]]:
     """
     Build the complete UDP port ledger across all MMDVM & YSF cross-mode services.
@@ -592,6 +593,7 @@ def _collect_all_bound_ports(
         )
 
     # 2. YSFGateway
+    ysf_active = (routing_mode == "ysfgateway") if ysf_gateway_running is None else bool(ysf_gateway_running)
     ysf_local = _get_int(ysf, "General", "LocalPort", 4200)
     ysf_rpt = _get_int(ysf, "General", "RptPort", 3200)
     ysf_net = _get_int(ysf, "Network", "Port", 42000)
@@ -603,7 +605,7 @@ def _collect_all_bound_ports(
         "bind",
         "Chained behind DG-ID 0" if routing_mode == "dgidgateway" else "Direct MMDVMHost YSF front-end",
         pair_with=ysf_rpt,
-        active=True,
+        active=ysf_active,
     )
     add(
         ysf_net,
@@ -612,7 +614,7 @@ def _collect_all_bound_ports(
         "Network.Port",
         "bind",
         "YSF reflector outbound/inbound UDP socket",
-        active=True,
+        active=ysf_active,
     )
     if _get_bool(ysf, "Remote Commands", "Enable", False):
         add(
@@ -622,7 +624,7 @@ def _collect_all_bound_ports(
             "Remote Commands.Port",
             "bind",
             "YSFGateway remote control socket",
-            active=True,
+            active=ysf_active,
         )
 
     # 3. YSFParrot
@@ -778,8 +780,11 @@ def build_port_broker_summary(
     instances: dict[int, dict[str, Any]],
     parrot_port: int,
     routing_mode: str,
+    ysf_gateway_running: bool | None = None,
 ) -> dict[str, Any]:
-    ledger, _ = _collect_all_bound_ports(config_dir, routes, instances, parrot_port, routing_mode)
+    ledger, _ = _collect_all_bound_ports(
+        config_dir, routes, instances, parrot_port, routing_mode, ysf_gateway_running=ysf_gateway_running
+    )
     collisions: list[dict[str, Any]] = []
 
     # 1. Detect duplicate local UDP port bindings across active services
