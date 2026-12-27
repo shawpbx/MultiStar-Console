@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { FileCode2, Server, Sliders, Terminal } from 'lucide-react';
+import { FileCode2, Server, Sliders, Terminal, Wifi } from 'lucide-react';
 import { ArchitectureView } from './components/ArchitectureView';
 import { ConfigEditorView } from './components/ConfigEditorView';
 import { CrossModeView } from './components/CrossModeView';
@@ -7,6 +7,7 @@ import { DgidConfigView } from './components/DgidConfigView';
 import { FleetControlView } from './components/FleetControlView';
 import { FleetStatusPage } from './components/FleetStatusPage';
 import { LiveActivityView } from './components/LiveActivityView';
+import { NetworkView } from './components/NetworkView';
 import { RawLogView } from './components/RawLogView';
 import { ServiceControlView } from './components/ServiceControlView';
 import { Sidebar } from './components/Sidebar';
@@ -34,6 +35,7 @@ interface ToastMessage {
 
 const SETUP_SUB_TABS: Array<{ id: SetupSubTab; label: string; icon: typeof Sliders }> = [
   { id: 'config', label: 'Configuration', icon: Sliders },
+  { id: 'network', label: 'Networking', icon: Wifi },
   { id: 'service', label: 'Service', icon: Server },
   { id: 'logs', label: 'Raw Log', icon: Terminal },
   { id: 'install', label: 'Install & System', icon: FileCode2 },
@@ -64,6 +66,8 @@ export default function App() {
   const [logError, setLogError] = useState<string | null>(null);
 
   const [serviceBusy, setServiceBusy] = useState(false);
+  const [dgidEnabled, setDgidEnabled] = useState<boolean>(true);
+  const [dgidBusy, setDgidBusy] = useState<boolean>(false);
   const [updateState, setUpdateState] = useState<SystemUpdateStatus | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -132,12 +136,26 @@ export default function App() {
     }
   }, []);
 
+  const fetchDgidMode = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ysf-services');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.routingMode === 'dgidgateway' || data?.routingMode === 'ysfgateway') {
+        setDgidEnabled(data.routingMode === 'dgidgateway');
+      }
+    } catch {
+      // Non-fatal on initial load
+    }
+  }, []);
+
   useEffect(() => {
     void fetchConfig();
     void fetchCrossmode();
     void fetchConnections();
     void fetchUpdateState();
-  }, [fetchConfig, fetchCrossmode, fetchConnections, fetchUpdateState]);
+    void fetchDgidMode();
+  }, [fetchConfig, fetchCrossmode, fetchConnections, fetchUpdateState, fetchDgidMode]);
 
   useEffect(() => {
     if (!updateBusy) return;
@@ -369,6 +387,34 @@ export default function App() {
     }
   };
 
+  const handleToggleDgid = async (enabled: boolean) => {
+    setDgidBusy(true);
+    const mode = enabled ? 'dgidgateway' : 'ysfgateway';
+    try {
+      const res = await fetch('/api/ysf-services/routing-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to toggle DG-ID routing mode.');
+      const resolvedMode = data?.data?.routingMode || mode;
+      setDgidEnabled(resolvedMode === 'dgidgateway');
+      void fetchConnections();
+      pushToast(
+        'success',
+        data.message ||
+          (resolvedMode === 'dgidgateway'
+            ? 'DG-ID routing enabled (DGIdGateway active).'
+            : 'DG-ID routing disabled (YSFGateway active).'),
+      );
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to toggle DG-ID routing.');
+    } finally {
+      setDgidBusy(false);
+    }
+  };
+
   const handleGitHubUpdate = async () => {
     if (updateBusy) return;
     setUpdateBusy(true);
@@ -414,6 +460,7 @@ export default function App() {
 
   const isSetupView =
     activeTab === 'config' ||
+    activeTab === 'network' ||
     activeTab === 'service' ||
     activeTab === 'logs' ||
     activeTab === 'install';
@@ -471,7 +518,7 @@ export default function App() {
               <div>
                 <h2 className="text-base font-semibold text-slate-100">Setup</h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Configure MMDVMHost hardware &amp; modes, control systemd services &amp; host power, inspect logs, and review system files.
+                  Configure MMDVMHost hardware &amp; modes, Wi-Fi &amp; Hotspot networking, systemd services &amp; host power, logs, and system files.
                 </p>
               </div>
               <div
@@ -515,6 +562,10 @@ export default function App() {
               onConnectMode={handleConnectMode}
               onDisconnectMode={handleDisconnectMode}
               onOpenConfig={() => setActiveTab('config')}
+              dgidEnabled={dgidEnabled}
+              dgidBusy={dgidBusy}
+              onToggleDgid={handleToggleDgid}
+              onOpenDgid={() => setActiveTab('dgid')}
               streamState={streamState}
               loading={loadingLogs}
               error={logError}
@@ -529,6 +580,8 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'network' && <NetworkView onNotify={pushToast} />}
+
           {activeTab === 'service' && (
             <ServiceControlView
               onNotify={pushToast}
@@ -539,7 +592,15 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'dgid' && <DgidConfigView onNotify={pushToast} />}
+          {activeTab === 'dgid' && (
+            <DgidConfigView
+              onNotify={pushToast}
+              onRoutingModeChange={(mode) => {
+                setDgidEnabled(mode === 'dgidgateway');
+                void fetchConnections();
+              }}
+            />
+          )}
 
           {activeTab === 'crossmode' && (
             <CrossModeView

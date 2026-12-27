@@ -108,15 +108,18 @@ apt-get install -y --no-install-recommends \
   build-essential \
   ca-certificates \
   curl \
+  dnsmasq-base \
   git \
   gnupg \
   i2c-tools \
+  iw \
   libi2c-dev \
   libmosquitto-dev \
   libmosquitto1 \
   libsamplerate0 \
   libsamplerate0-dev \
   mosquitto \
+  network-manager \
   nlohmann-json3-dev \
   pkg-config \
   python3 \
@@ -508,9 +511,15 @@ if systemctl list-unit-files dockstar-web.service >/dev/null 2>&1; then
   rm -rf /etc/systemd/system/dockstar-web.service.d
 fi
 
-for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
+for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
   install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
+if [[ -f "${INSTALL_DIR}/scripts/multistarconsole-net.py" ]]; then
+  install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/multistarconsole-net.py" /usr/local/sbin/multistarconsole-net
+fi
+if [[ -f "${INSTALL_DIR}/scripts/hotspot-fallback.sh" ]]; then
+  install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/hotspot-fallback.sh" /usr/local/sbin/multistarconsole-hotspot-fallback
+fi
 
 # Grant dialout/tty/gpio/i2c supplementary groups to mmdvmhost.service & multistarconsole-web.service
 MMDVM_EXTRA_GROUPS="dialout tty"
@@ -644,10 +653,19 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /bin/systemctl restart multistar-ysf2nxdn@[0-9][0-9].service, \
   /bin/systemctl enable multistar-ysf2nxdn@[0-9][0-9].service, \
   /bin/systemctl disable multistar-ysf2nxdn@[0-9][0-9].service, \
+  /usr/bin/systemctl enable dgidgateway.service, \
+  /usr/bin/systemctl disable dgidgateway.service, \
+  /usr/bin/systemctl enable ysfgateway.service, \
+  /usr/bin/systemctl disable ysfgateway.service, \
+  /bin/systemctl enable dgidgateway.service, \
+  /bin/systemctl disable dgidgateway.service, \
+  /bin/systemctl enable ysfgateway.service, \
+  /bin/systemctl disable ysfgateway.service, \
   /usr/bin/systemctl reboot, \
   /usr/bin/systemctl poweroff, \
   /bin/systemctl reboot, \
   /bin/systemctl poweroff, \
+  /usr/local/sbin/multistarconsole-net "", \
   /usr/local/sbin/multistarconsole-update ""
 
 multistarconsole ALL=(root) NOPASSWD: MULTISTARCONSOLE_SYSTEMCTL
@@ -664,6 +682,7 @@ log "Enabling and starting systemd services..."
 systemctl daemon-reload
 systemctl enable --now multistarconsole-web.service
 systemctl enable --now multistarconsole-oled.service || true
+systemctl enable multistarconsole-hotspot-fallback.service 2>/dev/null || true
 # Do not auto-start YSFGateway, P25Gateway, or NXDNGateway on boot;
 # DGIdGateway and YSFParrot handle System Fusion routing and echo on boot.
 systemctl disable --now ysfgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true

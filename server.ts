@@ -8,6 +8,7 @@ import dotenv from 'dotenv';
 import express, { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { BeaconDaemon } from './beacon/beaconDaemon';
+import { ExpressNetworkManager } from './backend/networkManager';
 import {
   ALLOWED_DGID_TYPES,
   DGID_BRIDGE_TYPES,
@@ -784,12 +785,17 @@ async function runSystemctlControl(action: 'start' | 'stop' | 'restart', unit: s
   return (stdout || stderr).trim();
 }
 
+const BOOT_TOGGLE_UNITS = new Set<string>([
+  'dgidgateway.service',
+  'ysfgateway.service',
+]);
+
 async function runSystemctlBootToggle(action: 'enable' | 'disable', unit: string): Promise<string> {
   if (action !== 'enable' && action !== 'disable') {
     throw new Error('Unsupported systemd boot action');
   }
-  if (!DGID_TEMPLATE_UNIT_RE.test(unit)) {
-    throw new Error(`Boot toggle is only permitted for managed DG-ID bridge units: ${unit}`);
+  if (!BOOT_TOGGLE_UNITS.has(unit) && !DGID_TEMPLATE_UNIT_RE.test(unit)) {
+    throw new Error(`Boot toggle is only permitted for managed YSF/DG-ID units: ${unit}`);
   }
   const isRoot = typeof process.geteuid === 'function' && process.geteuid() === 0;
   const cmd = isRoot ? 'systemctl' : 'sudo';
@@ -3822,10 +3828,14 @@ async function startServer() {
       });
     }
 
+    const instances = loadDgidInstances(cfgDir);
+
     if (MOCK_MODE) {
       mockYsfServices.dgidgateway = mode === 'dgidgateway';
-      if (mode === 'ysfgateway') {
-        mockYsfServices.ysfgateway = true;
+      mockYsfServices.ysfgateway = mode === 'ysfgateway';
+      for (const [idStr, inst] of Object.entries(instances)) {
+        const unit = bridgeServiceUnit(inst.type, Number(idStr));
+        if (unit) mockDgidInstances[unit] = mode === 'dgidgateway';
       }
       const ts = new Date().toISOString().replace('T', ' ').slice(0, 23);
       appendLogLineAndBroadcast(
@@ -3833,15 +3843,56 @@ async function startServer() {
       );
     } else {
       if (mode === 'dgidgateway') {
+        try {
+          await runSystemctlBootToggle('disable', 'ysfgateway.service');
+        } catch {
+          // ignore
+        }
         if (await isUnitRunningSafe('ysfgateway.service')) {
           await restartUnitIfAvailable('ysfgateway.service');
         }
+        try {
+          await runSystemctlBootToggle('enable', 'dgidgateway.service');
+        } catch {
+          // ignore
+        }
         await runSystemctlControl('restart', 'dgidgateway.service');
+        for (const [idStr, inst] of Object.entries(instances)) {
+          const unit = bridgeServiceUnit(inst.type, Number(idStr));
+          if (unit && fs.existsSync(`/usr/local/bin/${inst.type}`)) {
+            try {
+              await runSystemctlBootToggle('enable', unit);
+            } catch {
+              // ignore
+            }
+            await restartUnitIfAvailable(unit);
+          }
+        }
       } else {
+        for (const [idStr, inst] of Object.entries(instances)) {
+          const unit = bridgeServiceUnit(inst.type, Number(idStr));
+          if (unit) {
+            try {
+              await runSystemctlControl('stop', unit);
+            } catch {
+              // ignore
+            }
+          }
+        }
         try {
           await runSystemctlControl('stop', 'dgidgateway.service');
         } catch {
           // ignore if already stopped
+        }
+        try {
+          await runSystemctlBootToggle('disable', 'dgidgateway.service');
+        } catch {
+          // ignore
+        }
+        try {
+          await runSystemctlBootToggle('enable', 'ysfgateway.service');
+        } catch {
+          // ignore
         }
         await restartUnitIfAvailable('ysfgateway.service');
       }
@@ -3849,8 +3900,8 @@ async function startServer() {
 
     const message =
       mode === 'dgidgateway'
-        ? `Switched to DGIdGateway front-end (DG-ID 0 → YSFGateway on UDP ${ysfLocal}/${ysfRpt}).`
-        : 'Switched to direct YSFGateway mode (MMDVMHost ↔ YSFGateway on UDP 3200/4200).';
+        ? `DG-ID enabled (DGIdGateway on UDP 3200/4200, YSFGateway chained on ${ysfLocal}/${ysfRpt}).`
+        : 'DG-ID disabled (direct YSFGateway active on UDP 3200/4200 for Talkgroup & Reflector Connections).';
     res.json({ ok: true, message, data: await buildYsfServicesPayload() });
   });
 
@@ -4480,6 +4531,83 @@ async function startServer() {
           ? 'Host reboot initiated. The dashboard will reconnect once the system finishes booting.'
           : 'Host shutdown initiated. Wait for activity LEDs to stop before disconnecting power.',
     });
+  });
+
+  // 7d. Networking & Wi-Fi Hotspot API (Setup -> Networking)
+  const networkManager = new ExpressNetworkManager(path.dirname(MMDVM_INI_PATH), MOCK_MODE);
+
+  app.get('/api/network', async (_req: Request, res: Response) => {
+    res.json(await networkManager.getStatus());
+  });
+
+  app.post('/api/network/wifi/scan', async (_req: Request, res: Response) => {
+    const networks = await networkManager.scanWifi();
+    res.json({ ok: true, networks });
+  });
+
+  app.post('/api/network/wifi/connect', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await networkManager.wifiConnect(
+        String(body.ssid || ''),
+        String(body.password || ''),
+        body.iface ? String(body.iface) : undefined,
+      );
+      res.json({ ok: true, message: result.message, network: await networkManager.getStatus() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to connect to Wi-Fi.' });
+    }
+  });
+
+  app.post('/api/network/wifi/activate', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await networkManager.wifiActivate(String(body.name || ''));
+      res.json({ ok: true, message: result.message, network: await networkManager.getStatus() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to activate Wi-Fi profile.' });
+    }
+  });
+
+  app.post('/api/network/wifi/forget', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await networkManager.wifiForget(String(body.name || ''));
+      res.json({ ok: true, message: result.message, network: await networkManager.getStatus() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to forget Wi-Fi profile.' });
+    }
+  });
+
+  app.post('/api/network/interface/ipv4', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await networkManager.configureInterfaceIpv4({
+        iface: String(body.iface || ''),
+        method: String(body.method || 'dhcp'),
+        cidr: body.cidr ? String(body.cidr) : undefined,
+        gateway: body.gateway ? String(body.gateway) : undefined,
+        dns: body.dns,
+      });
+      res.json({ ok: true, message: result.message, network: await networkManager.getStatus() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to configure IPv4.' });
+    }
+  });
+
+  app.post('/api/network/hotspot/:action', async (req: Request, res: Response) => {
+    const action = String(req.params.action || '').trim().toLowerCase();
+    if (action !== 'start' && action !== 'stop' && action !== 'config') {
+      res.status(400).json({ detail: 'Unsupported hotspot action. Allowed: start, stop, config.' });
+      return;
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await networkManager.hotspotAction(action, body);
+      res.json({ ok: true, message: result.message, network: await networkManager.getStatus() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : `Failed to ${action} Wi-Fi Hotspot.` });
+    }
   });
 
   // 8. Safe allowlisted inspection of MultiStarConsole installer, systemd, config & backend source files

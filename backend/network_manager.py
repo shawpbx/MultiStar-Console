@@ -1,0 +1,691 @@
+"""
+MultiStarConsole Network & Wi-Fi Hotspot Manager (Python FastAPI backend)
+
+Reads live Ethernet, Wi-Fi, saved profiles, and Wi-Fi Hotspot AP status via
+NetworkManager (`nmcli`), and delegates privileged mutations through the
+root-owned `/usr/local/sbin/multistarconsole-net` helper via JSON stdin.
+Includes realistic interactive state when `MOCK_MODE=true`.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+from pathlib import Path
+from typing import Any
+
+NET_HELPER_BIN = Path("/usr/local/sbin/multistarconsole-net")
+HOTSPOT_PROFILE_NAME = "MultiStar-Hotspot"
+IFACE_RE = re.compile(r"^[a-zA-Z0-9._-]{1,20}$")
+
+
+def _nmcli_bin() -> str | None:
+    return shutil.which("nmcli")
+
+
+def _split_nmcli_escaped(line: str) -> list[str]:
+    """Split a `nmcli -t` colon-delimited line respecting `\\:` escapes."""
+    out: list[str] = []
+    cur: list[str] = []
+    esc = False
+    for ch in line:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+class NetworkManagerService:
+    def __init__(self, config_dir: Path, mock_mode: bool = False) -> None:
+        self.config_dir = config_dir
+        self.mock_mode = mock_mode
+        self.hotspot_meta_path = config_dir / "hotspot.json"
+
+        # Interactive mock state for AI Studio preview & local development
+        self._mock_interfaces: dict[str, dict[str, Any]] = {
+            "eth0": {
+                "name": "eth0",
+                "type": "ethernet",
+                "state": "connected",
+                "connected": True,
+                "connectionName": "Wired connection 1",
+                "method": "dhcp",
+                "ipv4": "192.168.1.48",
+                "cidr": "192.168.1.48/24",
+                "gateway": "192.168.1.1",
+                "dns": ["1.1.1.1", "8.8.8.8"],
+                "mac": "DC:A6:32:94:1E:0B",
+                "ssid": None,
+                "signal": None,
+                "mode": "client",
+            },
+            "wlan0": {
+                "name": "wlan0",
+                "type": "wifi",
+                "state": "connected",
+                "connected": True,
+                "connectionName": "Shack-5G",
+                "method": "dhcp",
+                "ipv4": "192.168.1.84",
+                "cidr": "192.168.1.84/24",
+                "gateway": "192.168.1.1",
+                "dns": ["1.1.1.1"],
+                "mac": "DC:A6:32:94:1E:0C",
+                "ssid": "Shack-5G",
+                "signal": 82,
+                "mode": "client",
+            },
+        }
+        self._mock_profiles: list[dict[str, Any]] = [
+            {"name": "Shack-5G", "ssid": "Shack-5G", "autoconnect": True, "active": True, "iface": "wlan0"},
+            {"name": "FieldPhone-Hotspot", "ssid": "FieldPhone-Hotspot", "autoconnect": True, "active": False, "iface": "wlan0"},
+            {"name": "Club-Repeater-Site", "ssid": "Club-Repeater-Site", "autoconnect": True, "active": False, "iface": "wlan0"},
+        ]
+        self._mock_scan: list[dict[str, Any]] = [
+            {"ssid": "Shack-5G", "signal": 82, "security": "WPA2", "inUse": True, "band": "5 GHz", "freqMhz": 5180},
+            {"ssid": "Shack-2.4G", "signal": 91, "security": "WPA2", "inUse": False, "band": "2.4 GHz", "freqMhz": 2437},
+            {"ssid": "FieldPhone-Hotspot", "signal": 68, "security": "WPA2 WPA3", "inUse": False, "band": "5 GHz", "freqMhz": 5745},
+            {"ssid": "ARRL-FieldDay-Mesh", "signal": 54, "security": "Open", "inUse": False, "band": "2.4 GHz", "freqMhz": 2412},
+            {"ssid": "NeighborNet-Guest", "signal": 36, "security": "WPA2", "inUse": False, "band": "2.4 GHz", "freqMhz": 2462},
+        ]
+        self._mock_hotspot: dict[str, Any] = {
+            "active": False,
+            "profileName": HOTSPOT_PROFILE_NAME,
+            "iface": "wlan0",
+            "ssid": "MultiStar-Hotspot",
+            "band": "bg",
+            "channel": 6,
+            "cidr": "10.42.0.1/24",
+            "ipAddress": "10.42.0.1",
+            "autoFallbackOnBoot": False,
+            "hasPassword": True,
+            "clientCount": 0,
+        }
+
+    def _load_hotspot_meta(self) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "ssid": "MultiStar-Hotspot",
+            "band": "bg",
+            "channel": 6,
+            "cidr": "10.42.0.1/24",
+            "autoFallbackOnBoot": False,
+            "hasPassword": False,
+            "iface": "wlan0",
+        }
+        if self.hotspot_meta_path.is_file():
+            try:
+                loaded = json.loads(self.hotspot_meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta.update(loaded)
+            except (OSError, json.JSONDecodeError):
+                pass
+        return meta
+
+    def _invoke_helper(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not NET_HELPER_BIN.is_file():
+            raise RuntimeError(
+                "Network helper /usr/local/sbin/multistarconsole-net is not installed yet. "
+                "Click GitHub Update or re-run install.sh."
+            )
+        cmd = [str(NET_HELPER_BIN)] if os.geteuid() == 0 else ["sudo", "-n", str(NET_HELPER_BIN)]
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=35,
+            shell=False,
+        )
+        raw_out = (proc.stdout or "").strip()
+        raw_err = (proc.stderr or "").strip()
+        if proc.returncode != 0:
+            detail = raw_err or raw_out or "Network helper command failed."
+            try:
+                parsed = json.loads(raw_err)
+                if isinstance(parsed, dict) and parsed.get("detail"):
+                    detail = str(parsed["detail"])
+            except Exception:
+                pass
+            if "a password is required" in detail.lower() or "not allowed" in detail.lower():
+                detail = (
+                    "Passwordless sudo for /usr/local/sbin/multistarconsole-net is not configured yet. "
+                    "Click GitHub Update or re-run install.sh."
+                )
+            raise RuntimeError(detail)
+        try:
+            return json.loads(raw_out) if raw_out else {"ok": True}
+        except json.JSONDecodeError:
+            return {"ok": True, "message": raw_out or "Network updated."}
+
+    def _query_hotspot_client_count(self, iface: str) -> int:
+        if not IFACE_RE.match(iface):
+            return 0
+        iw_bin = shutil.which("iw")
+        if iw_bin:
+            try:
+                proc = subprocess.run(
+                    [iw_bin, "dev", iface, "station", "dump"],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                    shell=False,
+                )
+                if proc.returncode == 0:
+                    return sum(1 for line in proc.stdout.splitlines() if line.startswith("Station "))
+            except Exception:
+                pass
+        return 0
+
+    def get_status(self) -> dict[str, Any]:
+        if self.mock_mode:
+            interfaces = list(self._mock_interfaces.values())
+            return {
+                "hostname": socket.gethostname(),
+                "nmcliAvailable": True,
+                "mockMode": True,
+                "wifiInterface": "wlan0",
+                "interfaces": interfaces,
+                "savedWifiProfiles": list(self._mock_profiles),
+                "hotspot": dict(self._mock_hotspot),
+            }
+
+        nmcli = _nmcli_bin()
+        if not nmcli:
+            return {
+                "hostname": socket.gethostname(),
+                "nmcliAvailable": False,
+                "mockMode": False,
+                "wifiInterface": None,
+                "interfaces": [],
+                "savedWifiProfiles": [],
+                "hotspot": {
+                    **self._load_hotspot_meta(),
+                    "active": False,
+                    "profileName": HOTSPOT_PROFILE_NAME,
+                    "ipAddress": str(self._load_hotspot_meta().get("cidr", "10.42.0.1/24")).split("/")[0],
+                    "clientCount": 0,
+                },
+            }
+
+        # 1. Enumerate ethernet and wifi devices
+        dev_proc = subprocess.run(
+            [nmcli, "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            shell=False,
+        )
+        interfaces: list[dict[str, Any]] = []
+        wifi_iface: str | None = None
+        active_conns: set[str] = set()
+
+        for line in (dev_proc.stdout or "").splitlines():
+            parts = _split_nmcli_escaped(line)
+            if len(parts) < 4:
+                continue
+            dev, dtype, dstate, conn_name = parts[0], parts[1], parts[2], parts[3]
+            if dtype not in {"ethernet", "wifi"}:
+                continue
+            if dtype == "wifi" and wifi_iface is None:
+                wifi_iface = dev
+            if conn_name and conn_name != "--":
+                active_conns.add(conn_name)
+
+            # Query per-device details
+            detail_proc = subprocess.run(
+                [nmcli, "-t", "-f", "GENERAL.HWADDR,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS", "device", "show", dev],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                shell=False,
+            )
+            mac = ""
+            cidr = ""
+            gateway = ""
+            dns: list[str] = []
+            for dline in (detail_proc.stdout or "").splitlines():
+                if ":" not in dline:
+                    continue
+                k, v = dline.split(":", 1)
+                v = v.strip()
+                if not v or v == "--":
+                    continue
+                if k == "GENERAL.HWADDR":
+                    mac = v
+                elif k.startswith("IP4.ADDRESS") and not cidr:
+                    cidr = v
+                elif k.startswith("IP4.GATEWAY") and not gateway:
+                    gateway = v
+                elif k.startswith("IP4.DNS"):
+                    dns.append(v)
+
+            method = "dhcp"
+            ssid: str | None = None
+            signal: int | None = None
+            mode = "client"
+            if conn_name and conn_name != "--":
+                cproc = subprocess.run(
+                    [nmcli, "-g", "ipv4.method,802-11-wireless.ssid,802-11-wireless.mode", "connection", "show", conn_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    shell=False,
+                )
+                clines = (cproc.stdout or "").splitlines()
+                if len(clines) >= 1:
+                    m_raw = clines[0].strip().lower()
+                    if m_raw == "manual":
+                        method = "static"
+                    elif m_raw == "shared":
+                        method = "shared"
+                if len(clines) >= 2 and clines[1].strip():
+                    ssid = clines[1].strip()
+                if len(clines) >= 3 and clines[2].strip().lower() == "ap":
+                    mode = "ap"
+
+            if dtype == "wifi" and mode == "client" and dstate == "connected":
+                sproc = subprocess.run(
+                    [nmcli, "-t", "-f", "IN-USE,SSID,SIGNAL", "device", "wifi", "list", "ifname", dev, "--rescan", "no"],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    shell=False,
+                )
+                for sline in (sproc.stdout or "").splitlines():
+                    sp = _split_nmcli_escaped(sline)
+                    if len(sp) >= 3 and sp[0].strip() == "*":
+                        if not ssid and sp[1].strip():
+                            ssid = sp[1].strip()
+                        try:
+                            signal = int(sp[2].strip())
+                        except ValueError:
+                            signal = None
+                        break
+
+            interfaces.append(
+                {
+                    "name": dev,
+                    "type": dtype,
+                    "state": dstate,
+                    "connected": dstate == "connected",
+                    "connectionName": conn_name if conn_name and conn_name != "--" else None,
+                    "method": method,
+                    "ipv4": cidr.split("/")[0] if cidr else None,
+                    "cidr": cidr or None,
+                    "gateway": gateway or None,
+                    "dns": dns,
+                    "mac": mac or None,
+                    "ssid": ssid,
+                    "signal": signal,
+                    "mode": mode,
+                }
+            )
+
+        # 2. Saved Wi-Fi profiles (excluding managed Hotspot AP profile)
+        saved_profiles: list[dict[str, Any]] = []
+        hotspot_profile_exists = False
+        c_proc = subprocess.run(
+            [nmcli, "-t", "-f", "NAME,TYPE,AUTOCONNECT,DEVICE", "connection", "show"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            shell=False,
+        )
+        for line in (c_proc.stdout or "").splitlines():
+            parts = _split_nmcli_escaped(line)
+            if len(parts) < 4:
+                continue
+            name, ctype, autoconn, cdev = parts[0], parts[1], parts[2], parts[3]
+            if name == HOTSPOT_PROFILE_NAME:
+                hotspot_profile_exists = True
+                continue
+            if ctype != "802-11-wireless":
+                continue
+            saved_profiles.append(
+                {
+                    "name": name,
+                    "ssid": name,
+                    "autoconnect": autoconn.lower() == "yes",
+                    "active": name in active_conns,
+                    "iface": cdev if cdev and cdev != "--" else (wifi_iface or "wlan0"),
+                }
+            )
+
+        # 3. Hotspot AP status
+        meta = self._load_hotspot_meta()
+        hotspot_active = HOTSPOT_PROFILE_NAME in active_conns
+        hs_iface = str(meta.get("iface") or wifi_iface or "wlan0")
+        hs_cidr = str(meta.get("cidr") or "10.42.0.1/24")
+        if hotspot_profile_exists:
+            hs_proc = subprocess.run(
+                [
+                    nmcli,
+                    "-g",
+                    "802-11-wireless.ssid,802-11-wireless.band,802-11-wireless.channel,ipv4.addresses",
+                    "connection",
+                    "show",
+                    HOTSPOT_PROFILE_NAME,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                shell=False,
+            )
+            hlines = (hs_proc.stdout or "").splitlines()
+            if len(hlines) >= 1 and hlines[0].strip():
+                meta["ssid"] = hlines[0].strip()
+            if len(hlines) >= 2 and hlines[1].strip() in {"bg", "a"}:
+                meta["band"] = hlines[1].strip()
+            if len(hlines) >= 3 and hlines[2].strip().isdigit():
+                meta["channel"] = int(hlines[2].strip())
+            if len(hlines) >= 4 and "/" in hlines[3].strip():
+                hs_cidr = hlines[3].strip()
+                meta["cidr"] = hs_cidr
+            meta["hasPassword"] = True
+
+        hotspot = {
+            "active": hotspot_active,
+            "profileName": HOTSPOT_PROFILE_NAME,
+            "iface": hs_iface,
+            "ssid": str(meta.get("ssid") or "MultiStar-Hotspot"),
+            "band": str(meta.get("band") or "bg"),
+            "channel": int(meta.get("channel") or 6),
+            "cidr": hs_cidr,
+            "ipAddress": hs_cidr.split("/")[0],
+            "autoFallbackOnBoot": bool(meta.get("autoFallbackOnBoot", False)),
+            "hasPassword": bool(meta.get("hasPassword", False)),
+            "clientCount": self._query_hotspot_client_count(hs_iface) if hotspot_active else 0,
+        }
+
+        return {
+            "hostname": socket.gethostname(),
+            "nmcliAvailable": True,
+            "mockMode": False,
+            "wifiInterface": wifi_iface,
+            "interfaces": interfaces,
+            "savedWifiProfiles": saved_profiles,
+            "hotspot": hotspot,
+        }
+
+    def scan_wifi(self) -> list[dict[str, Any]]:
+        if self.mock_mode:
+            active_ssid = self._mock_interfaces["wlan0"].get("ssid") if not self._mock_hotspot["active"] else None
+            return [
+                {**item, "inUse": bool(active_ssid and item["ssid"] == active_ssid)}
+                for item in self._mock_scan
+            ]
+
+        nmcli = _nmcli_bin()
+        if not nmcli:
+            return []
+        proc = subprocess.run(
+            [nmcli, "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,FREQ", "device", "wifi", "list", "--rescan", "yes"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            shell=False,
+        )
+        by_ssid: dict[str, dict[str, Any]] = {}
+        for line in (proc.stdout or "").splitlines():
+            parts = _split_nmcli_escaped(line)
+            if len(parts) < 5:
+                continue
+            in_use = parts[0].strip() == "*"
+            ssid = parts[1].strip()
+            if not ssid:
+                continue
+            try:
+                signal = int(parts[2].strip())
+            except ValueError:
+                signal = 0
+            sec = parts[3].strip() or "Open"
+            freq_match = re.search(r"(\d+)", parts[4])
+            freq_mhz = int(freq_match.group(1)) if freq_match else 2412
+            band = "5 GHz" if freq_mhz >= 4900 else "2.4 GHz"
+
+            prev = by_ssid.get(ssid)
+            if prev is None or in_use or signal > prev["signal"]:
+                by_ssid[ssid] = {
+                    "ssid": ssid,
+                    "signal": signal,
+                    "security": sec,
+                    "inUse": in_use or (prev["inUse"] if prev else False),
+                    "band": band,
+                    "freqMhz": freq_mhz,
+                }
+        return sorted(by_ssid.values(), key=lambda x: (not x["inUse"], -x["signal"], x["ssid"].lower()))
+
+    def wifi_connect(self, ssid: str, password: str = "", iface: str | None = None) -> dict[str, Any]:
+        clean_ssid = str(ssid or "").strip()
+        if not clean_ssid or len(clean_ssid) > 32:
+            raise ValueError("SSID must be 1–32 characters.")
+        if password and (len(password) < 8 or len(password) > 63):
+            raise ValueError("Wi-Fi passphrase must be 8–63 characters (or leave blank for an open network).")
+
+        if self.mock_mode:
+            self._mock_hotspot["active"] = False
+            self._mock_hotspot["clientCount"] = 0
+            wlan = self._mock_interfaces["wlan0"]
+            wlan.update(
+                {
+                    "state": "connected",
+                    "connected": True,
+                    "connectionName": clean_ssid,
+                    "method": "dhcp",
+                    "ipv4": "192.168.1.84",
+                    "cidr": "192.168.1.84/24",
+                    "gateway": "192.168.1.1",
+                    "ssid": clean_ssid,
+                    "signal": 84,
+                    "mode": "client",
+                }
+            )
+            found = False
+            for p in self._mock_profiles:
+                p["active"] = p["name"] == clean_ssid
+                if p["name"] == clean_ssid:
+                    found = True
+            if not found:
+                self._mock_profiles.insert(
+                    0,
+                    {"name": clean_ssid, "ssid": clean_ssid, "autoconnect": True, "active": True, "iface": "wlan0"},
+                )
+            return {"ok": True, "message": f"Connected wlan0 to '{clean_ssid}' (Mock Mode)."}
+
+        return self._invoke_helper({"action": "wifi_connect", "ssid": clean_ssid, "password": password, "iface": iface or ""})
+
+    def wifi_activate(self, name: str) -> dict[str, Any]:
+        clean = str(name or "").strip()
+        if not clean:
+            raise ValueError("Profile name is required.")
+        if self.mock_mode:
+            if not any(p["name"] == clean for p in self._mock_profiles):
+                raise ValueError(f"Profile '{clean}' not found.")
+            return self.wifi_connect(clean)
+        return self._invoke_helper({"action": "wifi_activate", "name": clean})
+
+    def wifi_forget(self, name: str) -> dict[str, Any]:
+        clean = str(name or "").strip()
+        if not clean:
+            raise ValueError("Profile name is required.")
+        if self.mock_mode:
+            self._mock_profiles = [p for p in self._mock_profiles if p["name"] != clean]
+            wlan = self._mock_interfaces["wlan0"]
+            if wlan.get("connectionName") == clean:
+                wlan.update({"state": "disconnected", "connected": False, "connectionName": None, "ipv4": None, "cidr": None, "ssid": None, "signal": None})
+            return {"ok": True, "message": f"Removed saved Wi-Fi profile '{clean}' (Mock Mode)."}
+        return self._invoke_helper({"action": "wifi_forget", "name": clean})
+
+    def configure_interface_ipv4(
+        self,
+        iface: str,
+        method: str,
+        cidr: str = "",
+        gateway: str = "",
+        dns: list[str] | str | None = None,
+    ) -> dict[str, Any]:
+        clean_iface = str(iface or "").strip()
+        clean_method = str(method or "dhcp").strip().lower()
+        if not IFACE_RE.match(clean_iface):
+            raise ValueError("Invalid interface name.")
+        if clean_method not in {"dhcp", "static"}:
+            raise ValueError("Method must be 'dhcp' or 'static'.")
+
+        dns_list: list[str] = []
+        if isinstance(dns, str):
+            dns_list = [x.strip() for x in re.split(r"[\s,]+", dns) if x.strip()]
+        elif isinstance(dns, list):
+            dns_list = [str(x).strip() for x in dns if str(x).strip()]
+
+        if clean_method == "static":
+            try:
+                parsed = ipaddress.IPv4Interface(cidr.strip())
+                cidr = str(parsed)
+            except ValueError as exc:
+                raise ValueError("Invalid static IPv4/CIDR (example: 192.168.1.50/24).") from exc
+            if gateway.strip():
+                try:
+                    gateway = str(ipaddress.IPv4Address(gateway.strip()))
+                except ValueError as exc:
+                    raise ValueError("Invalid gateway IPv4 address.") from exc
+            for d in dns_list:
+                try:
+                    ipaddress.IPv4Address(d)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid DNS IPv4 address '{d}'.") from exc
+
+        if self.mock_mode:
+            target = self._mock_interfaces.get(clean_iface)
+            if not target:
+                raise ValueError(f"Interface '{clean_iface}' not found.")
+            if clean_method == "dhcp":
+                default_ip = "192.168.1.48" if clean_iface == "eth0" else "192.168.1.84"
+                target.update(
+                    {
+                        "method": "dhcp",
+                        "ipv4": default_ip,
+                        "cidr": f"{default_ip}/24",
+                        "gateway": "192.168.1.1",
+                        "dns": ["1.1.1.1", "8.8.8.8"],
+                    }
+                )
+                return {"ok": True, "message": f"Switched {clean_iface} to DHCP (Mock Mode)."}
+            target.update(
+                {
+                    "method": "static",
+                    "ipv4": cidr.split("/")[0],
+                    "cidr": cidr,
+                    "gateway": gateway or None,
+                    "dns": dns_list,
+                }
+            )
+            return {"ok": True, "message": f"Applied static IPv4 {cidr} to {clean_iface} (Mock Mode)."}
+
+        return self._invoke_helper(
+            {
+                "action": "interface_ipv4",
+                "iface": clean_iface,
+                "method": clean_method,
+                "cidr": cidr,
+                "gateway": gateway,
+                "dns": dns_list,
+            }
+        )
+
+    def hotspot_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        act = action.strip().lower()
+        if act not in {"start", "stop", "config"}:
+            raise ValueError("Hotspot action must be 'start', 'stop', or 'config'.")
+
+        if self.mock_mode:
+            if act == "stop":
+                self._mock_hotspot["active"] = False
+                self._mock_hotspot["clientCount"] = 0
+                self._mock_interfaces["wlan0"].update(
+                    {
+                        "state": "connected",
+                        "connected": True,
+                        "connectionName": "Shack-5G",
+                        "method": "dhcp",
+                        "ipv4": "192.168.1.84",
+                        "cidr": "192.168.1.84/24",
+                        "gateway": "192.168.1.1",
+                        "ssid": "Shack-5G",
+                        "signal": 82,
+                        "mode": "client",
+                    }
+                )
+                return {"ok": True, "message": "Wi-Fi Hotspot stopped; wlan0 returned to client mode (Mock Mode)."}
+
+            ssid = str(payload.get("ssid") or self._mock_hotspot["ssid"]).strip()
+            if not ssid or len(ssid) > 32:
+                raise ValueError("Hotspot SSID must be 1–32 characters.")
+            psk = str(payload.get("password") or "")
+            if psk and (len(psk) < 8 or len(psk) > 63):
+                raise ValueError("Hotspot WPA2 passphrase must be 8–63 characters.")
+            band = str(payload.get("band") or self._mock_hotspot["band"]).strip().lower()
+            if band not in {"bg", "a"}:
+                raise ValueError("Band must be 'bg' or 'a'.")
+            channel = int(payload.get("channel") if payload.get("channel") is not None else self._mock_hotspot["channel"])
+            cidr = str(payload.get("cidr") or self._mock_hotspot["cidr"]).strip()
+            try:
+                parsed = ipaddress.IPv4Interface(cidr)
+                cidr = str(parsed)
+            except ValueError as exc:
+                raise ValueError("Invalid Hotspot IPv4/CIDR (example: 10.42.0.1/24).") from exc
+
+            self._mock_hotspot.update(
+                {
+                    "ssid": ssid,
+                    "band": band,
+                    "channel": channel,
+                    "cidr": cidr,
+                    "ipAddress": cidr.split("/")[0],
+                    "autoFallbackOnBoot": bool(
+                        payload.get("autoFallbackOnBoot")
+                        if payload.get("autoFallbackOnBoot") is not None
+                        else self._mock_hotspot["autoFallbackOnBoot"]
+                    ),
+                    "hasPassword": bool(psk or self._mock_hotspot["hasPassword"]),
+                }
+            )
+            if act == "start":
+                self._mock_hotspot["active"] = True
+                self._mock_hotspot["clientCount"] = 1
+                self._mock_interfaces["wlan0"].update(
+                    {
+                        "state": "connected",
+                        "connected": True,
+                        "connectionName": HOTSPOT_PROFILE_NAME,
+                        "method": "shared",
+                        "ipv4": cidr.split("/")[0],
+                        "cidr": cidr,
+                        "gateway": None,
+                        "ssid": ssid,
+                        "signal": None,
+                        "mode": "ap",
+                    }
+                )
+                for p in self._mock_profiles:
+                    p["active"] = False
+                return {
+                    "ok": True,
+                    "message": f"Wi-Fi Hotspot '{ssid}' started on wlan0 (http://{cidr.split('/')[0]}:8000) [Mock Mode].",
+                }
+            return {"ok": True, "message": f"Saved Wi-Fi Hotspot settings for '{ssid}' (Mock Mode)."}
+
+        helper_action = f"hotspot_{act}"
+        return self._invoke_helper({"action": helper_action, **payload})

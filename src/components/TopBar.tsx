@@ -10,6 +10,7 @@ const TAB_LABELS: Record<NavTab, string> = {
   live: 'Live Activity',
   dgid: 'DG-ID & Port Broker',
   config: 'Configuration',
+  network: 'Networking & Wi-Fi Hotspot',
   service: 'Service',
   crossmode: 'Cross-Mode',
   beacon: 'LAN Beacon',
@@ -18,7 +19,7 @@ const TAB_LABELS: Record<NavTab, string> = {
   install: 'Install & System',
 };
 
-const SETUP_TABS = new Set<NavTab>(['config', 'service', 'logs', 'install']);
+const SETUP_TABS = new Set<NavTab>(['config', 'network', 'service', 'logs', 'install']);
 
 export function TopBar({
   activeTab,

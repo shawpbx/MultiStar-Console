@@ -2,7 +2,7 @@ export type ModeGroup = 'DMR' | 'YSF' | 'D-Star' | 'P25' | 'NXDN';
 
 export type DigitalModeId = 'dmr' | 'ysf' | 'dstar' | 'p25' | 'nxdn';
 
-export type SetupSubTab = 'config' | 'service' | 'logs' | 'install';
+export type SetupSubTab = 'config' | 'service' | 'network' | 'logs' | 'install';
 
 export type NavTab = 'live' | 'dgid' | 'crossmode' | 'beacon' | 'fleet' | SetupSubTab;
 
@@ -606,5 +606,67 @@ export interface ServicesOverviewResponse {
   mockMode: boolean;
   services: ManagedServiceItem[];
 }
+
+// ---------------------------------------------------------------------------
+// Networking & Wi-Fi Hotspot Types (Setup -> Networking)
+// ---------------------------------------------------------------------------
+export interface NetworkInterfaceItem {
+  name: string;
+  type: 'ethernet' | 'wifi';
+  state: string;
+  connected: boolean;
+  connectionName: string | null;
+  method: 'dhcp' | 'static' | 'shared';
+  ipv4: string | null;
+  cidr: string | null;
+  gateway: string | null;
+  dns: string[];
+  mac: string | null;
+  ssid: string | null;
+  signal: number | null;
+  mode: 'client' | 'ap';
+}
+
+export interface SavedWifiProfile {
+  name: string;
+  ssid: string;
+  autoconnect: boolean;
+  active: boolean;
+  iface: string;
+}
+
+export interface WifiScanNetwork {
+  ssid: string;
+  signal: number;
+  security: string;
+  inUse: boolean;
+  band: '2.4 GHz' | '5 GHz';
+  freqMhz: number;
+}
+
+export interface HotspotStatus {
+  active: boolean;
+  profileName: string;
+  iface: string;
+  ssid: string;
+  band: 'bg' | 'a';
+  channel: number;
+  cidr: string;
+  ipAddress: string;
+  autoFallbackOnBoot: boolean;
+  hasPassword: boolean;
+  clientCount: number;
+}
+
+export interface NetworkStatusResponse {
+  hostname: string;
+  nmcliAvailable: boolean;
+  mockMode: boolean;
+  wifiInterface: string | null;
+  interfaces: NetworkInterfaceItem[];
+  savedWifiProfiles: SavedWifiProfile[];
+  hotspot: HotspotStatus;
+}
+
 
 

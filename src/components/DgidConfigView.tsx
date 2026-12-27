@@ -30,6 +30,7 @@ import type {
 
 interface DgidConfigViewProps {
   onNotify: (tone: 'success' | 'error', message: string) => void;
+  onRoutingModeChange?: (mode: YsfRoutingMode) => void;
 }
 
 const ROUTE_TYPES: DgidRouteType[] = [
@@ -56,7 +57,7 @@ function formatFreqMhz(hz: number): string {
   return `${(hz / 1_000_000).toFixed(6)} MHz`;
 }
 
-export function DgidConfigView({ onNotify }: DgidConfigViewProps) {
+export function DgidConfigView({ onNotify, onRoutingModeChange }: DgidConfigViewProps) {
   const [data, setData] = useState<YsfServicesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -154,7 +155,13 @@ export function DgidConfigView({ onNotify }: DgidConfigViewProps) {
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Failed to switch YSF routing mode.');
-      if (json.data) syncFormFromPayload(json.data as YsfServicesResponse);
+      if (json.data) {
+        const next = json.data as YsfServicesResponse;
+        syncFormFromPayload(next);
+        onRoutingModeChange?.(next.routingMode);
+      } else {
+        onRoutingModeChange?.(mode);
+      }
       onNotify('success', json.message || 'Updated YSF routing mode.');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to switch routing mode.');
@@ -558,9 +565,33 @@ export function DgidConfigView({ onNotify }: DgidConfigViewProps) {
         <section className="border border-[#1F2A3C] bg-[#111722] rounded-lg p-4 flex flex-col justify-between gap-3.5">
           <div>
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                YSF Front-End Mode
-              </h3>
+              <div className="flex items-center gap-2.5">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  DG-ID Routing
+                </h3>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={isDgidMode}
+                  disabled={busyKey !== null}
+                  onClick={() => void handleRoutingMode(isDgidMode ? 'ysfgateway' : 'dgidgateway')}
+                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 disabled:opacity-50 ${
+                    isDgidMode
+                      ? 'bg-cyan-500/80 border-cyan-400/70'
+                      : 'bg-[#1A2434] border-[#2C3B54]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                      isDgidMode ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+                <span className={`font-mono text-[11px] font-semibold ${isDgidMode ? 'text-cyan-300' : 'text-slate-500'}`}>
+                  {isDgidMode ? 'ON' : 'OFF'}
+                </span>
+              </div>
               <span className="font-mono text-[11px] text-cyan-300">
                 MMDVM 3200 ↔ 4200
               </span>

@@ -44,6 +44,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.lan_beacon import PythonLanBeaconService
 from backend.mmdvm_parser import HeardEntry, parse_mmdvm_line
+from backend.network_manager import NetworkManagerService
 from backend.port_broker import (
     OUTBOUND_POOLS,
     _read_station_meta,
@@ -119,7 +120,10 @@ if MMDVM_SERVICE not in ALLOWED_SYSTEMD_UNITS:
 INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("install.sh", "bash", "install.sh"),
     ("scripts/update-from-github.sh", "bash", "scripts/update-from-github.sh"),
+    ("scripts/multistarconsole-net.py", "python", "scripts/multistarconsole-net.py"),
+    ("scripts/hotspot-fallback.sh", "bash", "scripts/hotspot-fallback.sh"),
     ("systemd/multistarconsole-web.service", "ini", "systemd/multistarconsole-web.service"),
+    ("systemd/multistarconsole-hotspot-fallback.service", "ini", "systemd/multistarconsole-hotspot-fallback.service"),
     ("systemd/multistarconsole-oled.service", "ini", "systemd/multistarconsole-oled.service"),
     ("systemd/mmdvmhost.service", "ini", "systemd/mmdvmhost.service"),
     ("systemd/ysfgateway.service", "ini", "systemd/ysfgateway.service"),
@@ -203,6 +207,7 @@ class RuntimeState:
 
 
 state = RuntimeState()
+network_service = NetworkManagerService(config_dir=MMDVM_INI_PATH.parent, mock_mode=MOCK_MODE)
 
 
 # ---------------------------------------------------------------------------
@@ -797,11 +802,17 @@ def _run_systemctl_control(action: Literal["start", "stop", "restart"], unit: st
     return (proc.stdout or "").strip()
 
 
+BOOT_TOGGLE_UNITS = {
+    "dgidgateway.service",
+    "ysfgateway.service",
+}
+
+
 def _run_systemctl_boot_toggle(action: Literal["enable", "disable"], unit: str) -> str:
     if action not in {"enable", "disable"}:
         raise HTTPException(status_code=400, detail="Unsupported boot toggle action")
-    if not DGID_TEMPLATE_UNIT_RE.match(unit):
-        raise HTTPException(status_code=400, detail="Boot toggle is only permitted for managed DG-ID bridge units")
+    if unit not in BOOT_TOGGLE_UNITS and not DGID_TEMPLATE_UNIT_RE.match(unit):
+        raise HTTPException(status_code=400, detail="Boot toggle is only permitted for managed YSF/DG-ID units")
 
     systemctl_bin = _resolve_systemctl_bin()
     cmd = [systemctl_bin, action, unit] if os.geteuid() == 0 else ["sudo", "-n", systemctl_bin, action, unit]
@@ -3321,11 +3332,15 @@ async def api_set_ysf_routing_mode(request: Request):
 
     cfg_dir = MMDVM_INI_PATH.parent
     ports = apply_ysf_routing_mode(cfg_dir, mode)  # type: ignore[arg-type]
+    instances = load_dgid_instances(cfg_dir)
 
     if MOCK_MODE:
         state.mock_ysf_services["dgidgateway"] = mode == "dgidgateway"
-        if mode == "ysfgateway":
-            state.mock_ysf_services["ysfgateway"] = True
+        state.mock_ysf_services["ysfgateway"] = mode == "ysfgateway"
+        for dg_id, inst in instances.items():
+            unit = bridge_service_unit(str(inst.get("type", "")), int(dg_id))
+            if unit:
+                state.mock_dgid_instances[unit] = mode == "dgidgateway"
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
         append_log_line(
             f"I: {ts} YSF routing mode set to {mode} (YSFGateway {ports['ysfRptPort']}/{ports['ysfLocalPort']}) [MOCK_MODE]"
@@ -3337,20 +3352,52 @@ async def api_set_ysf_routing_mode(request: Request):
                     status_code=409,
                     detail="DGIdGateway binary (/usr/local/bin/DGIdGateway) is not installed yet. Run GitHub Update or install.sh first.",
                 )
+            try:
+                _run_systemctl_boot_toggle("disable", "ysfgateway.service")
+            except Exception:
+                pass
             if _is_unit_running_safe("ysfgateway.service"):
                 _restart_unit_if_available("ysfgateway.service")
+            try:
+                _run_systemctl_boot_toggle("enable", "dgidgateway.service")
+            except Exception:
+                pass
             _run_systemctl_control("restart", "dgidgateway.service")
+            for dg_id, inst in instances.items():
+                r_type = str(inst.get("type", ""))
+                unit = bridge_service_unit(r_type, int(dg_id))
+                if unit and os.access(f"/usr/local/bin/{r_type}", os.X_OK):
+                    try:
+                        _run_systemctl_boot_toggle("enable", unit)
+                    except Exception:
+                        pass
+                    _restart_unit_if_available(unit)
         else:
+            for dg_id, inst in instances.items():
+                unit = bridge_service_unit(str(inst.get("type", "")), int(dg_id))
+                if unit:
+                    try:
+                        _run_systemctl_control("stop", unit)
+                    except Exception:
+                        pass
             try:
                 _run_systemctl_control("stop", "dgidgateway.service")
+            except Exception:
+                pass
+            try:
+                _run_systemctl_boot_toggle("disable", "dgidgateway.service")
+            except Exception:
+                pass
+            try:
+                _run_systemctl_boot_toggle("enable", "ysfgateway.service")
             except Exception:
                 pass
             _restart_unit_if_available("ysfgateway.service")
 
     msg = (
-        f"Switched to DGIdGateway front-end (DG-ID 0 → YSFGateway on UDP {ports['ysfLocalPort']}/{ports['ysfRptPort']})."
+        f"DG-ID enabled (DGIdGateway on UDP 3200/4200, YSFGateway chained on {ports['ysfLocalPort']}/{ports['ysfRptPort']})."
         if mode == "dgidgateway"
-        else "Switched to direct YSFGateway mode (MMDVMHost ↔ YSFGateway on UDP 3200/4200)."
+        else "DG-ID disabled (direct YSFGateway active on UDP 3200/4200 for Talkgroup & Reflector Connections)."
     )
     return {"ok": True, "message": msg, "data": _build_ysf_services_payload()}
 
@@ -4031,6 +4078,113 @@ async def api_system_power(action: str, body: HostPowerRequest):
             else "Host shutdown initiated. Wait for activity LEDs to stop before disconnecting power."
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Networking & Wi-Fi Hotspot API (Setup -> Networking)
+# ---------------------------------------------------------------------------
+@app.get("/api/network")
+async def api_get_network_status():
+    return await asyncio.to_thread(network_service.get_status)
+
+
+@app.post("/api/network/wifi/scan")
+async def api_scan_wifi():
+    networks = await asyncio.to_thread(network_service.scan_wifi)
+    return {"ok": True, "networks": networks}
+
+
+@app.post("/api/network/wifi/connect")
+async def api_wifi_connect(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        res = await asyncio.to_thread(
+            network_service.wifi_connect,
+            str(body.get("ssid") or ""),
+            str(body.get("password") or ""),
+            str(body.get("iface") or "") or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    status = await asyncio.to_thread(network_service.get_status)
+    return {"ok": True, "message": res.get("message", "Connected to Wi-Fi."), "network": status}
+
+
+@app.post("/api/network/wifi/activate")
+async def api_wifi_activate(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        res = await asyncio.to_thread(network_service.wifi_activate, str(body.get("name") or ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    status = await asyncio.to_thread(network_service.get_status)
+    return {"ok": True, "message": res.get("message", "Activated Wi-Fi profile."), "network": status}
+
+
+@app.post("/api/network/wifi/forget")
+async def api_wifi_forget(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        res = await asyncio.to_thread(network_service.wifi_forget, str(body.get("name") or ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    status = await asyncio.to_thread(network_service.get_status)
+    return {"ok": True, "message": res.get("message", "Removed Wi-Fi profile."), "network": status}
+
+
+@app.post("/api/network/interface/ipv4")
+async def api_configure_interface_ipv4(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        res = await asyncio.to_thread(
+            network_service.configure_interface_ipv4,
+            str(body.get("iface") or ""),
+            str(body.get("method") or "dhcp"),
+            str(body.get("cidr") or ""),
+            str(body.get("gateway") or ""),
+            body.get("dns"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    status = await asyncio.to_thread(network_service.get_status)
+    return {"ok": True, "message": res.get("message", "Updated IPv4 settings."), "network": status}
+
+
+@app.post("/api/network/hotspot/{action}")
+async def api_network_hotspot(action: str, request: Request):
+    act = action.strip().lower()
+    if act not in {"start", "stop", "config"}:
+        raise HTTPException(status_code=400, detail="Unsupported hotspot action. Allowed: start, stop, config.")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        res = await asyncio.to_thread(network_service.hotspot_action, act, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    status = await asyncio.to_thread(network_service.get_status)
+    return {"ok": True, "message": res.get("message", f"Hotspot {act} completed."), "network": status}
 
 
 @app.get("/api/project-files")

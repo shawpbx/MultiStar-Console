@@ -17,6 +17,10 @@ interface LiveActivityViewProps {
   config: MmdvmConfig | null;
   connections: ConnectionsResponse | null;
   loadingConnections: boolean;
+  dgidEnabled: boolean;
+  dgidBusy: boolean;
+  onToggleDgid: (enabled: boolean) => Promise<void>;
+  onOpenDgid: () => void;
   onConnectMode: (mode: DigitalModeId, target: string, slot?: 1 | 2) => Promise<void>;
   onDisconnectMode: (mode: DigitalModeId, slot?: 1 | 2) => Promise<void>;
   onOpenConfig: () => void;
@@ -154,6 +158,10 @@ export function LiveActivityView({
   config,
   connections,
   loadingConnections,
+  dgidEnabled,
+  dgidBusy,
+  onToggleDgid,
+  onOpenDgid,
   onConnectMode,
   onDisconnectMode,
   onOpenConfig,
@@ -417,40 +425,74 @@ export function LiveActivityView({
         </div>
       </section>
 
-      {/* Talkgroup & Reflector Connections (grayed out — direct gateways disabled on boot in favor of DG-ID) */}
-      <section
-        aria-disabled="true"
-        className="border border-[#1F2A3C] bg-[#111722] rounded-lg overflow-hidden opacity-45 grayscale select-none"
-      >
-        <div className="px-5 py-3.5 border-b border-[#1F2A3C] flex flex-wrap items-center justify-between gap-2">
+      {/* Talkgroup & Reflector Connections */}
+      <section className="border border-[#1F2A3C] bg-[#111722] rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-[#1F2A3C] flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold text-slate-300">Talkgroup &amp; Reflector Connections</h2>
-              <span className="text-[11px] font-mono text-slate-400">Disabled (DG-ID active)</span>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-sm font-semibold text-slate-100">Talkgroup &amp; Reflector Connections</h2>
+              {/* DG-ID On/Off Switch */}
+              <div className="inline-flex items-center gap-2 pl-2.5 border-l border-[#243247]">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={dgidEnabled}
+                  disabled={dgidBusy}
+                  onClick={() => void onToggleDgid(!dgidEnabled)}
+                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 disabled:opacity-50 ${
+                    dgidEnabled
+                      ? 'bg-cyan-500/80 border-cyan-400/70'
+                      : 'bg-[#1A2434] border-[#2C3B54]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                      dgidEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+                <span className="text-xs font-medium text-slate-300 whitespace-nowrap">
+                  DG-ID{' '}
+                  <span className={`font-mono ${dgidEnabled ? 'text-cyan-300' : 'text-slate-500'}`}>
+                    {dgidBusy ? '…' : dgidEnabled ? 'ON' : 'OFF'}
+                  </span>
+                </span>
+                {dgidEnabled && (
+                  <button
+                    type="button"
+                    onClick={onOpenDgid}
+                    className="text-[11px] text-cyan-400 hover:text-cyan-300 underline underline-offset-2 whitespace-nowrap"
+                  >
+                    Configure
+                  </button>
+                )}
+              </div>
             </div>
-            <p className="text-xs text-slate-500 mt-0.5">
-              YSFGateway, P25Gateway, and NXDNGateway do not auto-start on boot. Manage routing in the DG-ID tab.
+            <p className="text-xs text-slate-400 mt-0.5">
+              {dgidEnabled
+                ? 'DG-ID routing is active for YSF (DG-ID 00 chains to YSFGateway). Turn DG-ID off for direct YSFGateway reflector linking.'
+                : 'Direct gateway mode active — link DMR talkgroups and YSF, D-Star, P25, or NXDN reflectors directly.'}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap pointer-events-none">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap">
             <span>{loadingConnections ? 'Loading…' : `${linkedCount} of 5 linked`}</span>
             <span className="text-slate-600" aria-hidden="true">
               ·
             </span>
             <button
               type="button"
-              disabled
+              disabled={updatingHosts}
               onClick={() => void handleUpdateHostFiles()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 font-sans text-xs font-medium rounded-md border border-[#243247] bg-[#0D131D] text-slate-400 cursor-not-allowed whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 font-sans text-xs font-medium rounded-md border border-[#243247] bg-[#0D131D] text-slate-200 hover:bg-[#172030] hover:border-cyan-500/40 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
-              <Database className="h-3 w-3 text-slate-500" />
-              <span>Update Host Files</span>
+              <Database className={`h-3 w-3 text-cyan-400 ${updatingHosts ? 'animate-pulse' : ''}`} />
+              <span>{updatingHosts ? 'Updating…' : 'Update Host Files'}</span>
             </button>
             <button
               type="button"
-              disabled
               onClick={onOpenConfig}
-              className="font-sans text-slate-500 cursor-not-allowed rounded"
+              className="font-sans text-cyan-400 hover:text-cyan-300 transition-colors rounded"
             >
               Mode Settings
             </button>
@@ -468,16 +510,15 @@ export function LiveActivityView({
             <span>{hostUpdateNotice.text}</span>
             <button
               type="button"
-              disabled
               onClick={() => setHostUpdateNotice(null)}
-              className="text-slate-400 text-[11px] font-medium shrink-0"
+              className="text-slate-300 hover:text-white text-[11px] font-medium shrink-0"
             >
               Dismiss
             </button>
           </div>
         )}
 
-        <fieldset disabled className="divide-y divide-[#1A2434] pointer-events-none">
+        <div className="divide-y divide-[#1A2434]">
           {DIGITAL_MODE_SPECS.map((spec) => {
             const conn = connections?.modes[spec.id];
             const enabledInConfig = isModeEnabledInConfig(spec.id);
@@ -490,7 +531,7 @@ export function LiveActivityView({
               <form
                 key={spec.id}
                 onSubmit={(e) => void handleConnectSubmit(e, spec.id)}
-                className="px-5 py-3 flex flex-col xl:flex-row xl:items-center gap-3"
+                className="px-5 py-3 flex flex-col xl:flex-row xl:items-center gap-3 hover:bg-[#131B2A]/50 transition-colors"
               >
                 {/* Column 1: Mode identity & current linked target */}
                 <div className="flex items-center justify-between xl:justify-start gap-4 xl:w-[270px] shrink-0">
@@ -543,12 +584,12 @@ export function LiveActivityView({
                           <button
                             key={slotNum}
                             type="button"
-                            disabled
+                            disabled={isBusy}
                             onClick={() => setDmrSlot(slotNum)}
-                            className={`px-2 py-1 text-[11px] font-mono font-medium rounded whitespace-nowrap ${
+                            className={`px-2 py-1 text-[11px] font-mono font-medium rounded whitespace-nowrap transition-colors ${
                               dmrSlot === slotNum
-                                ? 'bg-[#1D283A] text-slate-300'
-                                : 'text-slate-500'
+                                ? 'bg-[#1D283A] text-cyan-300'
+                                : 'text-slate-400 hover:text-slate-200'
                             }`}
                           >
                             TS{slotNum}
@@ -559,7 +600,7 @@ export function LiveActivityView({
 
                     <input
                       type="text"
-                      disabled
+                      disabled={isBusy}
                       inputMode={spec.inputMode}
                       value={currentValue}
                       onChange={(e) =>
@@ -570,7 +611,7 @@ export function LiveActivityView({
                       }
                       placeholder={spec.placeholder}
                       aria-label={`${spec.label} talkgroup or reflector`}
-                      className="flex-1 min-w-[150px] h-8 px-2.5 text-xs font-mono bg-[#0D131D] border border-[#1F2A3C] rounded-md text-slate-400 placeholder:text-slate-600 cursor-not-allowed"
+                      className="flex-1 min-w-[150px] h-8 px-2.5 text-xs font-mono bg-[#0D131D] border border-[#243247] rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/60"
                     />
                   </div>
 
@@ -580,14 +621,14 @@ export function LiveActivityView({
                       <button
                         key={preset.value}
                         type="button"
-                        disabled
+                        disabled={isBusy}
                         onClick={() =>
                           setDraftTargets((prev) => ({
                             ...prev,
                             [spec.id]: preset.value,
                           }))
                         }
-                        className="px-2 py-1 text-[11px] font-mono rounded border border-[#1F2A3C] bg-[#0D131D] text-slate-500 whitespace-nowrap shrink-0 cursor-not-allowed"
+                        className="px-2 py-1 text-[11px] font-mono rounded border border-[#1F2A3C] bg-[#0D131D] text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200 transition-colors whitespace-nowrap shrink-0"
                       >
                         {preset.label}
                       </button>
@@ -599,8 +640,8 @@ export function LiveActivityView({
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="submit"
-                    disabled
-                    className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium rounded-md border border-[#243247] bg-[#131A26] text-slate-500 cursor-not-allowed whitespace-nowrap"
+                    disabled={isBusy || !currentValue.trim()}
+                    className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium rounded-md border border-cyan-500/40 bg-cyan-950/35 text-cyan-200 hover:bg-cyan-900/45 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
                   >
                     {isBusy ? (
                       <RotateCw className="h-3.5 w-3.5 animate-spin shrink-0" />
@@ -611,9 +652,9 @@ export function LiveActivityView({
                   </button>
                   <button
                     type="button"
-                    disabled
+                    disabled={isBusy || !isLinked}
                     onClick={() => void handleDisconnectClick(spec.id)}
-                    className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 text-xs font-medium rounded-md border border-[#243247] bg-[#131A26] text-slate-500 cursor-not-allowed whitespace-nowrap"
+                    className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 text-xs font-medium rounded-md border border-[#243247] bg-[#131A26] text-slate-300 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
                   >
                     <Unlink className="h-3.5 w-3.5 shrink-0" />
                     <span>Unlink</span>
@@ -622,7 +663,7 @@ export function LiveActivityView({
               </form>
             );
           })}
-        </fieldset>
+        </div>
       </section>
 
       {/* Filter & Search Toolbar */}

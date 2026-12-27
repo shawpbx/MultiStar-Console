@@ -1,0 +1,11 @@
+[Unit]
+Description=MultiStarConsole Wi-Fi Hotspot Auto-Fallback on Boot
+After=NetworkManager-wait-online.service
+Wants=NetworkManager-wait-online.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/multistarconsole-hotspot-fallback
+
+[Install]
+WantedBy=multi-user.target

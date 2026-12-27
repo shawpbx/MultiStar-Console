@@ -169,13 +169,22 @@ if [[ -d /etc/mmdvmhost ]]; then
   fi
 fi
 
-for unit in multistarconsole-web.service multistarconsole-oled.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
+for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
   if [[ -f "${INSTALL_DIR}/systemd/${unit}" ]]; then
     install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
   fi
 done
 if [[ -f "${INSTALL_DIR}/scripts/update-from-github.sh" ]]; then
   install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/update-from-github.sh" /usr/local/sbin/multistarconsole-update
+fi
+if [[ -f "${INSTALL_DIR}/scripts/multistarconsole-net.py" ]]; then
+  install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/multistarconsole-net.py" /usr/local/sbin/multistarconsole-net
+fi
+if [[ -f "${INSTALL_DIR}/scripts/hotspot-fallback.sh" ]]; then
+  install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/hotspot-fallback.sh" /usr/local/sbin/multistarconsole-hotspot-fallback
+fi
+if ! dpkg -s dnsmasq-base >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq --no-install-recommends dnsmasq-base iw || true
 fi
 if ! grep -q "/usr/local/sbin/multistarconsole-update" /etc/sudoers.d/multistarconsole 2>/dev/null; then
   SUDO_UPD_TMP="$(mktemp)"
@@ -253,7 +262,28 @@ EOF
   fi
   rm -f "${SUDO_PWR_TMP}"
 fi
+if ! grep -q "/usr/local/sbin/multistarconsole-net" /etc/sudoers.d/multistarconsole /etc/sudoers.d/multistarconsole-network 2>/dev/null; then
+  SUDO_NET_TMP="$(mktemp)"
+  cat > "${SUDO_NET_TMP}" <<'EOF'
+Cmnd_Alias MULTISTARCONSOLE_NETWORK = \
+  /usr/local/sbin/multistarconsole-net "", \
+  /usr/bin/systemctl enable dgidgateway.service, \
+  /usr/bin/systemctl disable dgidgateway.service, \
+  /usr/bin/systemctl enable ysfgateway.service, \
+  /usr/bin/systemctl disable ysfgateway.service, \
+  /bin/systemctl enable dgidgateway.service, \
+  /bin/systemctl disable dgidgateway.service, \
+  /bin/systemctl enable ysfgateway.service, \
+  /bin/systemctl disable ysfgateway.service
+multistarconsole ALL=(root) NOPASSWD: MULTISTARCONSOLE_NETWORK
+EOF
+  if visudo -cf "${SUDO_NET_TMP}" >/dev/null 2>&1; then
+    install -m 0440 -o root -g root "${SUDO_NET_TMP}" /etc/sudoers.d/multistarconsole-network
+  fi
+  rm -f "${SUDO_NET_TMP}"
+fi
 systemctl daemon-reload
+systemctl enable multistarconsole-hotspot-fallback.service 2>/dev/null || true
 # Do not auto-start YSFGateway, P25Gateway, or NXDNGateway on boot; keep DGIdGateway & YSFParrot enabled
 systemctl disable --now ysfgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true
 if [[ -x /usr/local/bin/YSFParrot ]]; then
