@@ -4610,6 +4610,21 @@ async function startServer() {
     }
   });
 
+  app.post('/api/network/nat', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await networkManager.configureNat({
+        wifiToEthEnabled: body.wifiToEthEnabled !== undefined ? Boolean(body.wifiToEthEnabled) : undefined,
+        ethToWifiEnabled: body.ethToWifiEnabled !== undefined ? Boolean(body.ethToWifiEnabled) : undefined,
+        ethShareCidr: body.ethShareCidr ? String(body.ethShareCidr) : undefined,
+        autoFallbackOnBoot: body.autoFallbackOnBoot !== undefined ? Boolean(body.autoFallbackOnBoot) : undefined,
+      });
+      res.json({ ok: true, message: result.message, network: await networkManager.getStatus() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to update NAT settings.' });
+    }
+  });
+
   // 8. Safe allowlisted inspection of MultiStarConsole installer, systemd, config & backend source files
   app.get('/api/project-files', (_req: Request, res: Response) => {
     const files: Array<{ key: string; label: string; language: string; content: string }> = [];

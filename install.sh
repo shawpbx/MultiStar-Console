@@ -112,6 +112,7 @@ apt-get install -y --no-install-recommends \
   git \
   gnupg \
   i2c-tools \
+  iptables \
   iw \
   libi2c-dev \
   libmosquitto-dev \

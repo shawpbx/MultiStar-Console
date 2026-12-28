@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 
 const HOTSPOT_PROFILE_NAME = 'MultiStar-Hotspot';
+const ETH_NAT_PROFILE_NAME = 'MultiStar-Eth-NAT';
 const NET_HELPER_BIN = '/usr/local/sbin/multistarconsole-net';
 const IFACE_RE = /^[a-zA-Z0-9._-]{1,20}$/;
 const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
@@ -59,6 +60,16 @@ export interface HotspotStatus {
   clientCount: number;
 }
 
+export interface NatStatus {
+  wifiToEthEnabled: boolean;
+  ethToWifiEnabled: boolean;
+  ethShareCidr: string;
+  activeDirection: 'none' | 'wifi_to_eth' | 'eth_to_wifi';
+  ipForwarding: boolean;
+  ethInternet: boolean;
+  wifiInternet: boolean;
+}
+
 export interface NetworkStatusPayload {
   hostname: string;
   nmcliAvailable: boolean;
@@ -67,6 +78,22 @@ export interface NetworkStatusPayload {
   interfaces: NetworkInterfaceItem[];
   savedWifiProfiles: SavedWifiProfile[];
   hotspot: HotspotStatus;
+  nat: NatStatus;
+}
+
+function ipToUint32(ip: string): number {
+  const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
+  return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0;
+}
+
+function cidrsOverlap(cidrA: string, cidrB: string): boolean {
+  const [ipA, pAStr] = cidrA.split('/');
+  const [ipB, pBStr] = cidrB.split('/');
+  const pA = Number.parseInt(pAStr, 10);
+  const pB = Number.parseInt(pBStr, 10);
+  const minPrefix = Math.min(pA, pB);
+  const mask = minPrefix === 0 ? 0 : (~0 << (32 - minPrefix)) >>> 0;
+  return (ipToUint32(ipA) & mask) === (ipToUint32(ipB) & mask);
 }
 
 function validateCidr(raw: string): string {
@@ -77,6 +104,13 @@ function validateCidr(raw: string): string {
   const prefix = Number.parseInt(prefixStr, 10);
   if (!IPV4_RE.test(ip) || !Number.isInteger(prefix) || prefix < 8 || prefix > 30) {
     throw new Error(`Invalid IPv4/CIDR '${val}' (prefix must be /8–/30).`);
+  }
+  const ipNum = ipToUint32(ip);
+  const mask = (~0 << (32 - prefix)) >>> 0;
+  const net = (ipNum & mask) >>> 0;
+  const bcast = (net | (~mask >>> 0)) >>> 0;
+  if (ipNum === net || ipNum === bcast) {
+    throw new Error(`IPv4 host address '${val}' cannot be the network or broadcast address.`);
   }
   return `${ip}/${prefix}`;
 }
@@ -143,9 +177,17 @@ export class ExpressNetworkManager {
     channel: 6,
     cidr: '10.42.0.1/24',
     ipAddress: '10.42.0.1',
-    autoFallbackOnBoot: false,
+    autoFallbackOnBoot: true,
     hasPassword: true,
     clientCount: 0,
+  };
+
+  private mockNat = {
+    wifiToEthEnabled: false,
+    ethToWifiEnabled: false,
+    ethShareCidr: '10.42.1.1/24',
+    activeDirection: 'none' as 'none' | 'wifi_to_eth' | 'eth_to_wifi',
+    ipForwarding: false,
   };
 
   constructor(configDir: string, mockMode: boolean) {
@@ -198,6 +240,12 @@ export class ExpressNetworkManager {
 
   async getStatus(): Promise<NetworkStatusPayload> {
     if (this.mockMode) {
+      const eth = this.mockInterfaces.eth0;
+      const wlan = this.mockInterfaces.wlan0;
+      const ethInternet = Boolean(eth.connected && eth.method !== 'shared' && eth.gateway);
+      const wifiInternet = Boolean(
+        wlan.connected && wlan.mode === 'client' && !this.mockHotspot.active && wlan.gateway,
+      );
       return {
         hostname: os.hostname(),
         nmcliAvailable: true,
@@ -206,6 +254,11 @@ export class ExpressNetworkManager {
         interfaces: Object.values(this.mockInterfaces).map((i) => ({ ...i, dns: [...i.dns] })),
         savedWifiProfiles: this.mockProfiles.map((p) => ({ ...p })),
         hotspot: { ...this.mockHotspot },
+        nat: {
+          ...this.mockNat,
+          ethInternet,
+          wifiInternet,
+        },
       };
     }
 
@@ -221,11 +274,18 @@ export class ExpressNetworkManager {
         interfaces: [],
         savedWifiProfiles: [],
         hotspot: { ...this.mockHotspot, active: false, hasPassword: false },
+        nat: {
+          ...this.mockNat,
+          activeDirection: 'none',
+          ipForwarding: false,
+          ethInternet: false,
+          wifiInternet: false,
+        },
       };
     }
 
     const metaPath = path.join(this.configDir, 'hotspot.json');
-    let meta: Partial<HotspotStatus> = {};
+    let meta: Record<string, unknown> = {};
     if (fs.existsSync(metaPath)) {
       try {
         meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
@@ -242,8 +302,17 @@ export class ExpressNetworkManager {
       savedWifiProfiles: [],
       hotspot: {
         ...this.mockHotspot,
-        ...meta,
+        ...(meta as Partial<HotspotStatus>),
         active: false,
+      },
+      nat: {
+        wifiToEthEnabled: Boolean(meta.natWifiToEth ?? false),
+        ethToWifiEnabled: Boolean(meta.natEthToWifi ?? false),
+        ethShareCidr: String(meta.ethShareCidr || '10.42.1.1/24'),
+        activeDirection: 'none',
+        ipForwarding: false,
+        ethInternet: false,
+        wifiInternet: false,
       },
     };
   }
@@ -493,5 +562,146 @@ export class ExpressNetworkManager {
 
     const res = await this.invokeHelper({ action: `hotspot_${action}`, ...payload });
     return { ok: true, message: res.message || `Hotspot ${action} completed.` };
+  }
+
+  async configureNat(payload: {
+    wifiToEthEnabled?: boolean;
+    ethToWifiEnabled?: boolean;
+    ethShareCidr?: string;
+    autoFallbackOnBoot?: boolean;
+  }): Promise<{ ok: boolean; message: string }> {
+    const ethShareCidr = payload.ethShareCidr
+      ? validateCidr(String(payload.ethShareCidr))
+      : this.mockNat.ethShareCidr;
+
+    if (cidrsOverlap(this.mockHotspot.cidr, ethShareCidr)) {
+      throw new Error(
+        `Ethernet NAT subnet (${ethShareCidr}) overlaps with Wi-Fi Hotspot subnet (${this.mockHotspot.cidr}).`,
+      );
+    }
+
+    if (this.mockMode) {
+      const prevW2e = this.mockNat.wifiToEthEnabled;
+      const prevE2w = this.mockNat.ethToWifiEnabled;
+      const w2e = payload.wifiToEthEnabled !== undefined ? Boolean(payload.wifiToEthEnabled) : prevW2e;
+      const e2w = payload.ethToWifiEnabled !== undefined ? Boolean(payload.ethToWifiEnabled) : prevE2w;
+      if (payload.autoFallbackOnBoot !== undefined) {
+        this.mockHotspot.autoFallbackOnBoot = Boolean(payload.autoFallbackOnBoot);
+      }
+      this.mockNat.wifiToEthEnabled = w2e;
+      this.mockNat.ethToWifiEnabled = e2w;
+      this.mockNat.ethShareCidr = ethShareCidr;
+
+      const eth = this.mockInterfaces.eth0;
+      const wlan = this.mockInterfaces.wlan0;
+      const ethInet = Boolean(eth.connected && eth.method !== 'shared' && eth.gateway);
+      const wifiInet = Boolean(wlan.connected && wlan.mode === 'client' && !this.mockHotspot.active && wlan.gateway);
+
+      let preferred: 'wifi_to_eth' | 'eth_to_wifi' | null = null;
+      if (w2e && !prevW2e) preferred = 'wifi_to_eth';
+      else if (e2w && !prevE2w) preferred = 'eth_to_wifi';
+
+      let targetDir: 'none' | 'wifi_to_eth' | 'eth_to_wifi' = 'none';
+      if (preferred === 'wifi_to_eth' && w2e && (wifiInet || this.mockHotspot.active)) {
+        targetDir = 'wifi_to_eth';
+      } else if (preferred === 'eth_to_wifi' && e2w && (ethInet || eth.method === 'shared')) {
+        targetDir = 'eth_to_wifi';
+      } else if (e2w && ethInet) {
+        targetDir = 'eth_to_wifi';
+      } else if (w2e && wifiInet) {
+        targetDir = 'wifi_to_eth';
+      }
+
+      if (targetDir === 'wifi_to_eth') {
+        this.mockHotspot.active = false;
+        this.mockHotspot.clientCount = 0;
+        this.mockInterfaces.wlan0 = {
+          ...wlan,
+          state: 'connected',
+          connected: true,
+          connectionName: 'Shack-5G',
+          method: 'dhcp',
+          ipv4: '192.168.1.84',
+          cidr: '192.168.1.84/24',
+          gateway: '192.168.1.1',
+          ssid: 'Shack-5G',
+          signal: 82,
+          mode: 'client',
+        };
+        this.mockInterfaces.eth0 = {
+          ...eth,
+          state: 'connected',
+          connected: true,
+          connectionName: ETH_NAT_PROFILE_NAME,
+          method: 'shared',
+          ipv4: ethShareCidr.split('/')[0],
+          cidr: ethShareCidr,
+          gateway: null,
+        };
+        this.mockNat.activeDirection = 'wifi_to_eth';
+        this.mockNat.ipForwarding = true;
+        return {
+          ok: true,
+          message: `NAT active: sharing Wi-Fi (wlan0) internet to Ethernet (eth0, ${ethShareCidr}) [Mock Mode].`,
+        };
+      }
+
+      if (targetDir === 'eth_to_wifi') {
+        this.mockInterfaces.eth0 = {
+          ...eth,
+          state: 'connected',
+          connected: true,
+          connectionName: 'Wired connection 1',
+          method: 'dhcp',
+          ipv4: '192.168.1.48',
+          cidr: '192.168.1.48/24',
+          gateway: '192.168.1.1',
+        };
+        this.mockHotspot.active = true;
+        this.mockHotspot.clientCount = 1;
+        this.mockInterfaces.wlan0 = {
+          ...wlan,
+          state: 'connected',
+          connected: true,
+          connectionName: HOTSPOT_PROFILE_NAME,
+          method: 'shared',
+          ipv4: this.mockHotspot.ipAddress,
+          cidr: this.mockHotspot.cidr,
+          gateway: null,
+          ssid: this.mockHotspot.ssid,
+          signal: null,
+          mode: 'ap',
+        };
+        this.mockNat.activeDirection = 'eth_to_wifi';
+        this.mockNat.ipForwarding = true;
+        return {
+          ok: true,
+          message: `NAT active: sharing Ethernet (eth0) internet over Wi-Fi Hotspot '${this.mockHotspot.ssid}' [Mock Mode].`,
+        };
+      }
+
+      if (eth.connectionName === ETH_NAT_PROFILE_NAME) {
+        this.mockInterfaces.eth0 = {
+          ...eth,
+          connectionName: 'Wired connection 1',
+          method: 'dhcp',
+          ipv4: '192.168.1.48',
+          cidr: '192.168.1.48/24',
+          gateway: '192.168.1.1',
+        };
+      }
+      this.mockNat.activeDirection = 'none';
+      this.mockNat.ipForwarding = false;
+      return { ok: true, message: 'NAT internet sharing updated (Mock Mode).' };
+    }
+
+    const res = await this.invokeHelper({
+      action: 'nat_config',
+      wifiToEthEnabled: payload.wifiToEthEnabled,
+      ethToWifiEnabled: payload.ethToWifiEnabled,
+      ethShareCidr,
+      autoFallbackOnBoot: payload.autoFallbackOnBoot,
+    });
+    return { ok: true, message: res.message || 'NAT settings updated.' };
   }
 }

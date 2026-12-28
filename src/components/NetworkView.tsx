@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Cable,
   CheckCircle2,
   Eye,
@@ -66,8 +67,12 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
   const [apBand, setApBand] = useState<'bg' | 'a'>('bg');
   const [apChannel, setApChannel] = useState<number>(6);
   const [apCidr, setApCidr] = useState('10.42.0.1/24');
-  const [apAutoFallback, setApAutoFallback] = useState(false);
+  const [apAutoFallback, setApAutoFallback] = useState(true);
   const [apDirty, setApDirty] = useState(false);
+
+  // NAT Internet Sharing form state
+  const [ethShareCidr, setEthShareCidr] = useState('10.42.1.1/24');
+  const [natCidrDirty, setNatCidrDirty] = useState(false);
 
   const syncFromResponse = useCallback((payload: NetworkStatusResponse, forceHotspotForm = false) => {
     setData(payload);
@@ -82,7 +87,13 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
         setApDirty(false);
       }
     }
-  }, [apDirty]);
+    if (forceHotspotForm || !natCidrDirty) {
+      setEthShareCidr(payload.nat?.ethShareCidr || '10.42.1.1/24');
+      if (forceHotspotForm) {
+        setNatCidrDirty(false);
+      }
+    }
+  }, [apDirty, natCidrDirty]);
 
   const fetchNetwork = useCallback(
     async (forceHotspotForm = false) => {
@@ -271,6 +282,35 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
     }
   };
 
+  const handleNatUpdate = async (patch: {
+    wifiToEthEnabled?: boolean;
+    ethToWifiEnabled?: boolean;
+    ethShareCidr?: string;
+    autoFallbackOnBoot?: boolean;
+  }) => {
+    setBusyKey('nat:update');
+    try {
+      const res = await fetch('/api/network/nat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          wifiToEthEnabled: patch.wifiToEthEnabled,
+          ethToWifiEnabled: patch.ethToWifiEnabled,
+          ethShareCidr: (patch.ethShareCidr ?? ethShareCidr).trim() || '10.42.1.1/24',
+          autoFallbackOnBoot: patch.autoFallbackOnBoot,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Failed to update NAT settings.');
+      if (json.network) syncFromResponse(json.network as NetworkStatusResponse, true);
+      onNotify('success', json.message || 'Updated NAT internet sharing settings.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to update NAT settings.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const ethIface = useMemo(
     () => data?.interfaces.find((i) => i.type === 'ethernet') || null,
     [data],
@@ -379,11 +419,255 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
           <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
           <div>
             NetworkManager (<code className="font-mono">nmcli</code>) was not detected on this host. Install{' '}
-            <code className="font-mono">network-manager</code> and <code className="font-mono">dnsmasq-base</code> or run{' '}
-            <code className="font-mono">install.sh</code> to enable live Wi-Fi &amp; Hotspot control.
+            <code className="font-mono">network-manager</code>, <code className="font-mono">dnsmasq-base</code>, and{' '}
+            <code className="font-mono">iptables</code> or run <code className="font-mono">install.sh</code> to enable live Wi-Fi, NAT, and Hotspot control.
           </div>
         </div>
       )}
+
+      {/* NAT Internet Sharing & Default Offline AP Fallback */}
+      <section className="bg-[#111722] border border-[#1F2A3C] rounded-lg overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#1F2A3C] flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <ArrowLeftRight
+                className={`h-4 w-4 ${
+                  data?.nat?.activeDirection && data.nat.activeDirection !== 'none'
+                    ? 'text-emerald-400'
+                    : 'text-cyan-400'
+                }`}
+              />
+              <h2 className="text-sm font-semibold text-slate-100">NAT Internet Sharing &amp; Offline AP Fallback</h2>
+              <span
+                className={`px-2 py-0.5 text-[10px] font-mono uppercase rounded border ${
+                  data?.nat?.activeDirection && data.nat.activeDirection !== 'none'
+                    ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
+                    : 'bg-[#0D121B] border-[#243247] text-slate-400'
+                }`}
+              >
+                {data?.nat?.activeDirection === 'wifi_to_eth'
+                  ? 'NAT: Wi-Fi -> eth0'
+                  : data?.nat?.activeDirection === 'eth_to_wifi'
+                    ? 'NAT: eth0 -> Wi-Fi AP'
+                    : 'NAT Idle'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400 mt-1">
+              Share internet via NAT when Wi-Fi or <code className="font-mono">eth0</code> is online. When neither connection is available, the node defaults to Wi-Fi AP mode.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border ${
+                data?.nat?.wifiInternet
+                  ? 'bg-emerald-950/40 border-emerald-500/35 text-emerald-300'
+                  : 'bg-[#0D121B] border-[#243247] text-slate-400'
+              }`}
+            >
+              <Wifi className="h-3 w-3" />
+              <span>Wi-Fi Internet: {data?.nat?.wifiInternet ? 'Online' : 'Offline'}</span>
+            </span>
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border ${
+                data?.nat?.ethInternet
+                  ? 'bg-emerald-950/40 border-emerald-500/35 text-emerald-300'
+                  : 'bg-[#0D121B] border-[#243247] text-slate-400'
+              }`}
+            >
+              <Cable className="h-3 w-3" />
+              <span>eth0 Internet: {data?.nat?.ethInternet ? 'Online' : 'Offline'}</span>
+            </span>
+          </div>
+        </div>
+
+        <div className="p-5 space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            {/* Switch 1: Wi-Fi Internet -> eth0 NAT */}
+            <div className="p-4 rounded-md bg-[#0B1019] border border-[#1F2A3C] flex flex-col justify-between gap-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">NAT: Wi-Fi &rarr; Ethernet (eth0)</div>
+                  <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                    When Wi-Fi has internet, share it out <code className="font-mono">eth0</code> with DHCP &amp; NAT masquerade.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Enable NAT from Wi-Fi to eth0"
+                  aria-checked={Boolean(data?.nat?.wifiToEthEnabled)}
+                  disabled={busyKey !== null}
+                  onClick={() =>
+                    void handleNatUpdate({ wifiToEthEnabled: !data?.nat?.wifiToEthEnabled })
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 disabled:opacity-50 ${
+                    data?.nat?.wifiToEthEnabled
+                      ? 'bg-emerald-500/25 border-emerald-500/50'
+                      : 'bg-[#111722] border-[#2A3950]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 rounded-full transition-transform ${
+                      data?.nat?.wifiToEthEnabled
+                        ? 'translate-x-5 bg-emerald-400'
+                        : 'translate-x-1 bg-slate-500'
+                    }`}
+                  />
+                </button>
+              </div>
+              <div className="text-[11px] font-mono text-slate-400 flex items-center justify-between pt-2 border-t border-[#1A2434]">
+                <span>Status</span>
+                <span
+                  className={
+                    data?.nat?.activeDirection === 'wifi_to_eth'
+                      ? 'text-emerald-400'
+                      : data?.nat?.wifiToEthEnabled
+                        ? 'text-cyan-300'
+                        : 'text-slate-500'
+                  }
+                >
+                  {data?.nat?.activeDirection === 'wifi_to_eth'
+                    ? 'Active'
+                    : data?.nat?.wifiToEthEnabled
+                      ? 'Armed (waiting for Wi-Fi)'
+                      : 'Off'}
+                </span>
+              </div>
+            </div>
+
+            {/* Switch 2: eth0 Internet -> Wi-Fi AP NAT */}
+            <div className="p-4 rounded-md bg-[#0B1019] border border-[#1F2A3C] flex flex-col justify-between gap-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">NAT: Ethernet (eth0) &rarr; Wi-Fi AP</div>
+                  <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                    When <code className="font-mono">eth0</code> has internet, share it over the Wi-Fi Hotspot AP via NAT.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Enable NAT from eth0 to Wi-Fi AP"
+                  aria-checked={Boolean(data?.nat?.ethToWifiEnabled)}
+                  disabled={busyKey !== null}
+                  onClick={() =>
+                    void handleNatUpdate({ ethToWifiEnabled: !data?.nat?.ethToWifiEnabled })
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 disabled:opacity-50 ${
+                    data?.nat?.ethToWifiEnabled
+                      ? 'bg-emerald-500/25 border-emerald-500/50'
+                      : 'bg-[#111722] border-[#2A3950]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 rounded-full transition-transform ${
+                      data?.nat?.ethToWifiEnabled
+                        ? 'translate-x-5 bg-emerald-400'
+                        : 'translate-x-1 bg-slate-500'
+                    }`}
+                  />
+                </button>
+              </div>
+              <div className="text-[11px] font-mono text-slate-400 flex items-center justify-between pt-2 border-t border-[#1A2434]">
+                <span>Status</span>
+                <span
+                  className={
+                    data?.nat?.activeDirection === 'eth_to_wifi'
+                      ? 'text-emerald-400'
+                      : data?.nat?.ethToWifiEnabled
+                        ? 'text-cyan-300'
+                        : 'text-slate-500'
+                  }
+                >
+                  {data?.nat?.activeDirection === 'eth_to_wifi'
+                    ? 'Active'
+                    : data?.nat?.ethToWifiEnabled
+                      ? 'Armed (waiting for eth0)'
+                      : 'Off'}
+                </span>
+              </div>
+            </div>
+
+            {/* Switch 3: Default No-Connection Wi-Fi AP Fallback */}
+            <div className="p-4 rounded-md bg-[#0B1019] border border-[#1F2A3C] flex flex-col justify-between gap-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">Default Offline Wi-Fi AP Mode</div>
+                  <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                    When neither <code className="font-mono">eth0</code> nor Wi-Fi is connected, automatically turn on Wi-Fi AP mode.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Default to Wi-Fi AP mode when offline"
+                  aria-checked={Boolean(data?.hotspot?.autoFallbackOnBoot)}
+                  disabled={busyKey !== null}
+                  onClick={() =>
+                    void handleNatUpdate({
+                      autoFallbackOnBoot: !data?.hotspot?.autoFallbackOnBoot,
+                    })
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 disabled:opacity-50 ${
+                    data?.hotspot?.autoFallbackOnBoot
+                      ? 'bg-amber-500/25 border-amber-500/50'
+                      : 'bg-[#111722] border-[#2A3950]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 rounded-full transition-transform ${
+                      data?.hotspot?.autoFallbackOnBoot
+                        ? 'translate-x-5 bg-amber-400'
+                        : 'translate-x-1 bg-slate-500'
+                    }`}
+                  />
+                </button>
+              </div>
+              <div className="text-[11px] font-mono text-slate-400 flex items-center justify-between pt-2 border-t border-[#1A2434]">
+                <span>No-Link Fallback</span>
+                <span className={data?.hotspot?.autoFallbackOnBoot ? 'text-amber-300' : 'text-slate-500'}>
+                  {data?.hotspot?.autoFallbackOnBoot ? 'Enabled (Default)' : 'Disabled'}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Ethernet NAT Shared Subnet configuration */}
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-2 border-t border-[#1F2A3C]">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+              <label htmlFor="eth-nat-cidr" className="text-xs text-slate-300 whitespace-nowrap">
+                Ethernet NAT Shared Subnet (<code className="font-mono">eth0</code>)
+              </label>
+              <input
+                id="eth-nat-cidr"
+                type="text"
+                value={ethShareCidr}
+                onChange={(e) => {
+                  setEthShareCidr(e.target.value);
+                  setNatCidrDirty(true);
+                }}
+                placeholder="10.42.1.1/24"
+                className="w-44 px-3 py-1.5 text-xs font-mono rounded-md bg-[#0A0F18] border border-[#243247] text-slate-100 focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-mono text-slate-500">
+                IPv4 Forward: {data?.nat?.ipForwarding ? 'ON' : 'OFF'}
+              </span>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void handleNatUpdate({ ethShareCidr })}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#243247] bg-[#0D121B] text-slate-200 hover:bg-[#172131] hover:border-cyan-500/40 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5 text-cyan-400" />
+                <span>{busyKey === 'nat:update' ? 'Applying...' : 'Apply NAT Settings'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Wi-Fi Hotspot (Access Point) Card */}
       <section className="bg-[#111722] border border-[#1F2A3C] rounded-lg overflow-hidden">
@@ -562,7 +846,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
                 className="h-4 w-4 rounded border-[#2A3950] bg-[#0A0F18] text-cyan-500 focus:ring-cyan-500"
               />
               <span>
-                Auto-start Hotspot on boot if no saved Wi-Fi network connects within 25 seconds
+                Default to Wi-Fi AP mode on boot when neither Ethernet (<code className="font-mono">eth0</code>) nor Wi-Fi is connected
               </span>
             </label>
 

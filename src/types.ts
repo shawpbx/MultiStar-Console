@@ -658,6 +658,16 @@ export interface HotspotStatus {
   clientCount: number;
 }
 
+export interface NatStatus {
+  wifiToEthEnabled: boolean;
+  ethToWifiEnabled: boolean;
+  ethShareCidr: string;
+  activeDirection: 'none' | 'wifi_to_eth' | 'eth_to_wifi';
+  ipForwarding: boolean;
+  ethInternet: boolean;
+  wifiInternet: boolean;
+}
+
 export interface NetworkStatusResponse {
   hostname: string;
   nmcliAvailable: boolean;
@@ -666,6 +676,7 @@ export interface NetworkStatusResponse {
   interfaces: NetworkInterfaceItem[];
   savedWifiProfiles: SavedWifiProfile[];
   hotspot: HotspotStatus;
+  nat: NatStatus;
 }
 
 

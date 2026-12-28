@@ -4187,6 +4187,24 @@ async def api_network_hotspot(action: str, request: Request):
     return {"ok": True, "message": res.get("message", f"Hotspot {act} completed."), "network": status}
 
 
+@app.post("/api/network/nat")
+async def api_network_nat(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        res = await asyncio.to_thread(network_service.configure_nat, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    status = await asyncio.to_thread(network_service.get_status)
+    return {"ok": True, "message": res.get("message", "Updated NAT sharing settings."), "network": status}
+
+
 @app.get("/api/project-files")
 async def api_project_files():
     """Return read-only allowlisted installer, systemd, config, and backend source files."""

@@ -183,8 +183,8 @@ fi
 if [[ -f "${INSTALL_DIR}/scripts/hotspot-fallback.sh" ]]; then
   install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/hotspot-fallback.sh" /usr/local/sbin/multistarconsole-hotspot-fallback
 fi
-if ! dpkg -s dnsmasq-base >/dev/null 2>&1; then
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq --no-install-recommends dnsmasq-base iw || true
+if ! dpkg -s dnsmasq-base >/dev/null 2>&1 || ! dpkg -s iptables >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq --no-install-recommends dnsmasq-base iptables iw || true
 fi
 if ! grep -q "/usr/local/sbin/multistarconsole-update" /etc/sudoers.d/multistarconsole 2>/dev/null; then
   SUDO_UPD_TMP="$(mktemp)"

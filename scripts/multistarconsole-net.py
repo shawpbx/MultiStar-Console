@@ -7,7 +7,8 @@ Invoked by the unprivileged `multistarconsole` web backend via:
 
 Reads a single JSON command object from stdin (so Wi-Fi and Hotspot passphrases
 are never exposed on process command lines), validates all fields strictly, and
-executes NetworkManager (`nmcli`) with shell=False.
+executes NetworkManager (`nmcli`) and NAT forwarding (`iptables` / sysctl) with
+shell=False.
 """
 
 from __future__ import annotations
@@ -17,24 +18,34 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 HOTSPOT_PROFILE_NAME = "MultiStar-Hotspot"
+ETH_NAT_PROFILE_NAME = "MultiStar-Eth-NAT"
 HOTSPOT_CONFIG_PATH = Path("/etc/mmdvmhost/hotspot.json")
+SYSCTL_NAT_PATH = Path("/etc/sysctl.d/99-multistarconsole-nat.conf")
+NAT_COMMENT = "multistar-nat"
 
 IFACE_RE = re.compile(r"^[a-zA-Z0-9._-]{1,20}$")
 PROFILE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:@ -]{0,63}$")
 CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 ALLOWED_BG_CHANNELS = set(range(1, 12))
-ALLOWED_A_CHANNELS = {36, 40, 44, 48, 149, 153, 157, 161}
+ALLOWED_A_CHANNELS = {36, 40, 44, 48, 149, 153, 157, 161, 165}
 
 
 def _nmcli_bin() -> str:
     return shutil.which("nmcli") or "/usr/bin/nmcli"
+
+
+def _iptables_bin() -> str | None:
+    return shutil.which("iptables") or (
+        "/usr/sbin/iptables" if Path("/usr/sbin/iptables").is_file() else None
+    )
 
 
 def _run_nmcli(args: list[str], timeout: int = 25) -> subprocess.CompletedProcess[str]:
@@ -102,13 +113,21 @@ def _validate_ipv4(addr: Any, label: str = "IPv4 address") -> str:
         raise ValueError(f"Invalid {label} '{val}'.") from exc
 
 
-def _detect_wifi_iface() -> str:
+def _detect_iface_by_type(target_type: str, fallback: str) -> str:
     proc = _run_nmcli(["-t", "-f", "DEVICE,TYPE", "device", "status"], timeout=8)
     for line in (proc.stdout or "").splitlines():
         parts = line.split(":", 1)
-        if len(parts) == 2 and parts[1].strip() == "wifi" and IFACE_RE.match(parts[0].strip()):
+        if len(parts) == 2 and parts[1].strip() == target_type and IFACE_RE.match(parts[0].strip()):
             return parts[0].strip()
-    return "wlan0"
+    return fallback
+
+
+def _detect_wifi_iface() -> str:
+    return _detect_iface_by_type("wifi", "wlan0")
+
+
+def _detect_eth_iface() -> str:
+    return _detect_iface_by_type("ethernet", "eth0")
 
 
 def _load_hotspot_meta() -> dict[str, Any]:
@@ -117,9 +136,12 @@ def _load_hotspot_meta() -> dict[str, Any]:
         "band": "bg",
         "channel": 6,
         "cidr": "10.42.0.1/24",
-        "autoFallbackOnBoot": False,
+        "autoFallbackOnBoot": True,
         "hasPassword": False,
         "iface": "wlan0",
+        "natWifiToEth": False,
+        "natEthToWifi": False,
+        "ethShareCidr": "10.42.1.1/24",
     }
     if HOTSPOT_CONFIG_PATH.is_file():
         try:
@@ -139,9 +161,12 @@ def _save_hotspot_meta(meta: dict[str, Any]) -> None:
         "band": str(meta.get("band") or "bg"),
         "channel": int(meta.get("channel") or 6),
         "cidr": str(meta.get("cidr") or "10.42.0.1/24"),
-        "autoFallbackOnBoot": bool(meta.get("autoFallbackOnBoot", False)),
+        "autoFallbackOnBoot": bool(meta.get("autoFallbackOnBoot", True)),
         "hasPassword": bool(meta.get("hasPassword", False)),
         "iface": str(meta.get("iface") or "wlan0"),
+        "natWifiToEth": bool(meta.get("natWifiToEth", False)),
+        "natEthToWifi": bool(meta.get("natEthToWifi", False)),
+        "ethShareCidr": str(meta.get("ethShareCidr") or "10.42.1.1/24"),
     }
     tmp = HOTSPOT_CONFIG_PATH.with_name(f".hotspot.json.tmp.{os.getpid()}")
     tmp.write_text(json.dumps(safe, indent=2) + "\n", encoding="utf-8")
@@ -166,6 +191,243 @@ def _profile_exists(name: str) -> bool:
 def _is_profile_active(name: str) -> bool:
     proc = _run_nmcli(["-t", "-f", "NAME", "connection", "show", "--active"], timeout=8)
     return any(line.strip() == name for line in (proc.stdout or "").splitlines())
+
+
+def _device_state(iface: str) -> tuple[str, str]:
+    """Return (state, active_connection_name) for an interface."""
+    proc = _run_nmcli(["-t", "-f", "DEVICE,STATE,CONNECTION", "device", "status"], timeout=8)
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0].strip() == iface:
+            conn = parts[2].strip()
+            return parts[1].strip().lower(), ("" if conn == "--" else conn)
+    return "unavailable", ""
+
+
+def _iface_has_internet(iface: str) -> bool:
+    """Check whether a client/WAN interface has outbound internet reachability."""
+    state, conn = _device_state(iface)
+    if state != "connected":
+        return False
+    if conn in {HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME}:
+        return False
+
+    # Verify the interface has an IPv4 address + gateway
+    gw_proc = _run_nmcli(["-g", "IP4.GATEWAY", "device", "show", iface], timeout=5)
+    gw = (gw_proc.stdout or "").strip()
+    if not gw or gw == "--":
+        return False
+
+    # Probe hardcoded public DNS port 53 bound to this interface (no user-supplied hosts)
+    so_bindtodevice = getattr(socket, "SO_BINDTODEVICE", 25)
+    for target_ip in ("1.1.1.1", "8.8.8.8"):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(1.5)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, so_bindtodevice, iface.encode("ascii") + b"\x00")
+            sock.connect((target_ip, 53))
+            return True
+        except OSError:
+            continue
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return False
+
+
+def _set_ip_forwarding(enabled: bool) -> None:
+    val = "1" if enabled else "0"
+    try:
+        Path("/proc/sys/net/ipv4/ip_forward").write_text(f"{val}\n", encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        SYSCTL_NAT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SYSCTL_NAT_PATH.write_text(
+            f"# Managed by MultiStarConsole NAT Internet Sharing\nnet.ipv4.ip_forward = {val}\n",
+            encoding="utf-8",
+        )
+        os.chmod(SYSCTL_NAT_PATH, 0o644)
+    except OSError:
+        pass
+
+
+def _clear_nat_iptables() -> None:
+    ipt = _iptables_bin()
+    if not ipt:
+        return
+    for table, chain in (("nat", "POSTROUTING"), ("filter", "FORWARD")):
+        proc = subprocess.run(
+            [ipt, "-t", table, "-S", chain],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            shell=False,
+        )
+        if proc.returncode != 0:
+            continue
+        for line in (proc.stdout or "").splitlines():
+            if NAT_COMMENT not in line or not line.startswith(f"-A {chain} "):
+                continue
+            # Convert `-A <chain> ...` into `-D <chain> ...` safely via shlex
+            import shlex
+
+            tokens = shlex.split(line)
+            if len(tokens) >= 2 and tokens[0] == "-A":
+                tokens[0] = "-D"
+                subprocess.run(
+                    [ipt, "-t", table, *tokens],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    shell=False,
+                )
+
+
+def _apply_nat_iptables(in_iface: str, out_iface: str) -> None:
+    in_iface = _validate_iface(in_iface)
+    out_iface = _validate_iface(out_iface)
+    _clear_nat_iptables()
+    _set_ip_forwarding(True)
+    ipt = _iptables_bin()
+    if not ipt:
+        return
+    rules = [
+        [ipt, "-t", "nat", "-A", "POSTROUTING", "-o", out_iface, "-m", "comment", "--comment", NAT_COMMENT, "-j", "MASQUERADE"],
+        [ipt, "-t", "filter", "-A", "FORWARD", "-i", in_iface, "-o", out_iface, "-m", "comment", "--comment", NAT_COMMENT, "-j", "ACCEPT"],
+        [
+            ipt,
+            "-t",
+            "filter",
+            "-A",
+            "FORWARD",
+            "-i",
+            out_iface,
+            "-o",
+            in_iface,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "RELATED,ESTABLISHED",
+            "-m",
+            "comment",
+            "--comment",
+            NAT_COMMENT,
+            "-j",
+            "ACCEPT",
+        ],
+    ]
+    for cmd in rules:
+        subprocess.run(cmd, capture_output=True, text=True, timeout=6, shell=False)
+
+
+def _ensure_eth_nat_profile_up(eth_iface: str, cidr: str) -> None:
+    eth_iface = _validate_iface(eth_iface)
+    cidr = _validate_cidr(cidr)
+    if not _profile_exists(ETH_NAT_PROFILE_NAME):
+        add_cmd = [
+            "connection",
+            "add",
+            "type",
+            "ethernet",
+            "ifname",
+            eth_iface,
+            "con-name",
+            ETH_NAT_PROFILE_NAME,
+            "connection.autoconnect",
+            "no",
+            "ipv4.method",
+            "shared",
+            "ipv4.addresses",
+            cidr,
+            "ipv6.method",
+            "disabled",
+        ]
+        proc = _run_nmcli(add_cmd, timeout=20)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "Failed to create Ethernet NAT profile.").strip())
+    else:
+        mod_cmd = [
+            "connection",
+            "modify",
+            ETH_NAT_PROFILE_NAME,
+            "connection.interface-name",
+            eth_iface,
+            "connection.autoconnect",
+            "no",
+            "ipv4.method",
+            "shared",
+            "ipv4.addresses",
+            cidr,
+            "ipv6.method",
+            "disabled",
+        ]
+        proc = _run_nmcli(mod_cmd, timeout=20)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "Failed to update Ethernet NAT profile.").strip())
+
+    up_proc = _run_nmcli(["connection", "up", ETH_NAT_PROFILE_NAME], timeout=25)
+    if up_proc.returncode != 0:
+        raise RuntimeError((up_proc.stderr or up_proc.stdout or "Failed to activate Ethernet NAT sharing.").strip())
+
+
+def _teardown_eth_nat(eth_iface: str) -> None:
+    if _is_profile_active(ETH_NAT_PROFILE_NAME):
+        _run_nmcli(["connection", "down", ETH_NAT_PROFILE_NAME], timeout=15)
+        _run_nmcli(["device", "connect", eth_iface], timeout=15)
+
+
+def _ensure_hotspot_ap_up(meta: dict[str, Any], allow_open_fallback: bool = False) -> None:
+    if _profile_exists(HOTSPOT_PROFILE_NAME):
+        if not _is_profile_active(HOTSPOT_PROFILE_NAME):
+            up_proc = _run_nmcli(["connection", "up", HOTSPOT_PROFILE_NAME], timeout=25)
+            if up_proc.returncode != 0:
+                raise RuntimeError((up_proc.stderr or up_proc.stdout or "Failed to start Wi-Fi Hotspot AP.").strip())
+        return
+
+    if not allow_open_fallback:
+        raise ValueError("Configure a Wi-Fi Hotspot WPA2 passphrase first before enabling eth0 -> Wi-Fi NAT.")
+
+    # Fresh headless node with zero connections and no passphrase configured yet:
+    # start a local-only setup AP (no WAN forwarding) so the user can reach the console and set WPA2.
+    iface = _validate_iface(meta.get("iface") or _detect_wifi_iface())
+    ssid = _validate_ssid(meta.get("ssid") or "MultiStar-Hotspot")
+    band = str(meta.get("band") or "bg")
+    if band not in {"bg", "a"}:
+        band = "bg"
+    channel = int(meta.get("channel") or (6 if band == "bg" else 36))
+    cidr = _validate_cidr(meta.get("cidr") or "10.42.0.1/24")
+    add_cmd = [
+        "connection",
+        "add",
+        "type",
+        "wifi",
+        "ifname",
+        iface,
+        "con-name",
+        HOTSPOT_PROFILE_NAME,
+        "autoconnect",
+        "no",
+        "ssid",
+        ssid,
+        "802-11-wireless.mode",
+        "ap",
+        "802-11-wireless.band",
+        band,
+        "802-11-wireless.channel",
+        str(channel),
+        "ipv4.method",
+        "shared",
+        "ipv4.addresses",
+        cidr,
+        "ipv6.method",
+        "disabled",
+    ]
+    proc = _run_nmcli(add_cmd, timeout=20)
+    if proc.returncode == 0:
+        _run_nmcli(["connection", "up", HOTSPOT_PROFILE_NAME], timeout=25)
 
 
 def _action_wifi_connect(payload: dict[str, Any]) -> dict[str, Any]:
@@ -233,8 +495,8 @@ def _action_wifi_activate(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _action_wifi_forget(payload: dict[str, Any]) -> dict[str, Any]:
     name = _validate_profile(payload.get("name"))
-    if name == HOTSPOT_PROFILE_NAME:
-        raise ValueError("Cannot delete the managed Hotspot profile here; stop the hotspot instead.")
+    if name in {HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME}:
+        raise ValueError("Cannot delete a managed Hotspot or NAT profile here.")
     # Verify this profile is actually a wifi connection (never delete ethernet)
     type_proc = _run_nmcli(["-g", "connection.type", "connection", "show", name], timeout=8)
     conn_type = (type_proc.stdout or "").strip().lower()
@@ -255,12 +517,17 @@ def _action_interface_ipv4(payload: dict[str, Any]) -> dict[str, Any]:
     # Find active or associated NetworkManager connection for this interface
     dev_proc = _run_nmcli(["-g", "GENERAL.CONNECTION", "device", "show", iface], timeout=8)
     con_name = (dev_proc.stdout or "").strip()
-    if not con_name or con_name == "--":
-        # Look for any existing profile bound to this interface
+    if not con_name or con_name in {"--", HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME}:
+        # Look for any existing client profile bound to this interface
+        con_name = ""
         list_proc = _run_nmcli(["-t", "-f", "NAME,DEVICE", "connection", "show"], timeout=8)
         for line in (list_proc.stdout or "").splitlines():
             parts = line.rsplit(":", 1)
-            if len(parts) == 2 and parts[1].strip() == iface and parts[0].strip() != HOTSPOT_PROFILE_NAME:
+            if (
+                len(parts) == 2
+                and parts[1].strip() == iface
+                and parts[0].strip() not in {HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME}
+            ):
                 con_name = parts[0].strip()
                 break
     if not con_name or con_name == "--":
@@ -340,18 +607,19 @@ def _configure_hotspot_profile(payload: dict[str, Any], require_password_if_new:
     if band == "bg" and channel not in ALLOWED_BG_CHANNELS:
         raise ValueError("2.4 GHz channel must be between 1 and 11.")
     if band == "a" and channel not in ALLOWED_A_CHANNELS:
-        raise ValueError("5 GHz channel must be one of 36, 40, 44, 48, 149, 153, 157, 161.")
+        raise ValueError("5 GHz channel must be one of 36, 40, 44, 48, 149, 153, 157, 161, 165.")
 
     cidr = _validate_cidr(payload.get("cidr") or existing_meta.get("cidr") or "10.42.0.1/24")
     auto_fallback = bool(
         payload.get("autoFallbackOnBoot")
         if payload.get("autoFallbackOnBoot") is not None
-        else existing_meta.get("autoFallbackOnBoot", False)
+        else existing_meta.get("autoFallbackOnBoot", True)
     )
 
     profile_present = _profile_exists(HOTSPOT_PROFILE_NAME)
     raw_psk = str(payload.get("password") or "")
-    psk = _validate_psk(raw_psk, required=(require_password_if_new and not profile_present))
+    has_existing_psk = bool(existing_meta.get("hasPassword")) and profile_present
+    psk = _validate_psk(raw_psk, required=(require_password_if_new and not has_existing_psk))
 
     if not profile_present:
         if not psk:
@@ -418,28 +686,34 @@ def _configure_hotspot_profile(payload: dict[str, Any], require_password_if_new:
             cidr,
             "ipv6.method",
             "disabled",
-            "wifi-sec.key-mgmt",
-            "wpa-psk",
-            "wifi-sec.proto",
-            "rsn",
-            "wifi-sec.pairwise",
-            "ccmp",
-            "wifi-sec.group",
-            "ccmp",
         ]
         if psk:
-            mod_cmd.extend(["wifi-sec.psk", psk])
+            mod_cmd.extend(
+                [
+                    "wifi-sec.key-mgmt",
+                    "wpa-psk",
+                    "wifi-sec.proto",
+                    "rsn",
+                    "wifi-sec.pairwise",
+                    "ccmp",
+                    "wifi-sec.group",
+                    "ccmp",
+                    "wifi-sec.psk",
+                    psk,
+                ]
+            )
         proc = _run_nmcli(mod_cmd, timeout=20)
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout or "Failed to update Hotspot profile.").strip())
 
     meta = {
+        **existing_meta,
         "ssid": ssid,
         "band": band,
         "channel": channel,
         "cidr": cidr,
         "autoFallbackOnBoot": auto_fallback,
-        "hasPassword": bool(psk or existing_meta.get("hasPassword") or profile_present),
+        "hasPassword": bool(psk or has_existing_psk),
         "iface": iface,
     }
     _save_hotspot_meta(meta)
@@ -453,6 +727,8 @@ def _action_hotspot_config(payload: dict[str, Any]) -> dict[str, Any]:
         up_proc = _run_nmcli(["connection", "up", HOTSPOT_PROFILE_NAME], timeout=25)
         if up_proc.returncode != 0:
             raise RuntimeError((up_proc.stderr or up_proc.stdout or "Updated Hotspot config but failed to reload AP.").strip())
+        if not meta.get("natEthToWifi"):
+            _set_ip_forwarding(False)
         return {"ok": True, "message": f"Updated and reloaded Wi-Fi Hotspot '{meta['ssid']}' ({meta['cidr']})."}
     return {"ok": True, "message": f"Saved Wi-Fi Hotspot settings for '{meta['ssid']}'."}
 
@@ -462,6 +738,12 @@ def _action_hotspot_start(payload: dict[str, Any]) -> dict[str, Any]:
     proc = _run_nmcli(["connection", "up", HOTSPOT_PROFILE_NAME], timeout=25)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or "Failed to start Wi-Fi Hotspot AP.").strip())
+    eth_iface = _detect_eth_iface()
+    if meta.get("natEthToWifi") and _iface_has_internet(eth_iface):
+        _apply_nat_iptables(meta["iface"], eth_iface)
+    else:
+        _clear_nat_iptables()
+        _set_ip_forwarding(False)
     ap_ip = meta["cidr"].split("/")[0]
     return {
         "ok": True,
@@ -474,10 +756,162 @@ def _action_hotspot_stop(payload: dict[str, Any]) -> dict[str, Any]:
         proc = _run_nmcli(["connection", "down", HOTSPOT_PROFILE_NAME], timeout=20)
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout or "Failed to stop Wi-Fi Hotspot AP.").strip())
-    # Optionally let NetworkManager reconnect to a saved Wi-Fi network
-    iface = _validate_iface(payload.get("iface") or _load_hotspot_meta().get("iface") or _detect_wifi_iface())
+    meta = _load_hotspot_meta()
+    iface = _validate_iface(payload.get("iface") or meta.get("iface") or _detect_wifi_iface())
     _run_nmcli(["device", "connect", iface], timeout=20)
+    if not _is_profile_active(ETH_NAT_PROFILE_NAME):
+        _clear_nat_iptables()
+        _set_ip_forwarding(False)
     return {"ok": True, "message": f"Wi-Fi Hotspot stopped on {iface}."}
+
+
+def _reconcile_nat_and_fallback(
+    meta: dict[str, Any],
+    preferred_direction: str | None = None,
+    allow_open_fallback: bool = False,
+) -> dict[str, Any]:
+    eth_iface = _detect_eth_iface()
+    wifi_iface = _validate_iface(meta.get("iface") or _detect_wifi_iface())
+    eth_share_cidr = _validate_cidr(meta.get("ethShareCidr") or "10.42.1.1/24")
+
+    wifi_to_eth = bool(meta.get("natWifiToEth", False))
+    eth_to_wifi = bool(meta.get("natEthToWifi", False))
+    auto_fallback = bool(meta.get("autoFallbackOnBoot", True))
+
+    eth_internet = _iface_has_internet(eth_iface)
+    wifi_internet = _iface_has_internet(wifi_iface)
+
+    # Determine target NAT direction based on live internet availability and user switches
+    target_dir = "none"
+    if preferred_direction == "wifi_to_eth" and wifi_to_eth and wifi_internet:
+        target_dir = "wifi_to_eth"
+    elif preferred_direction == "eth_to_wifi" and eth_to_wifi and eth_internet:
+        target_dir = "eth_to_wifi"
+    elif eth_to_wifi and eth_internet:
+        target_dir = "eth_to_wifi"
+    elif wifi_to_eth and wifi_internet and not eth_internet:
+        target_dir = "wifi_to_eth"
+
+    if target_dir == "wifi_to_eth":
+        if _is_profile_active(HOTSPOT_PROFILE_NAME):
+            _run_nmcli(["connection", "down", HOTSPOT_PROFILE_NAME], timeout=12)
+        _ensure_eth_nat_profile_up(eth_iface, eth_share_cidr)
+        _apply_nat_iptables(eth_iface, wifi_iface)
+        return {
+            "ok": True,
+            "activeDirection": "wifi_to_eth",
+            "message": f"NAT active: sharing Wi-Fi ({wifi_iface}) internet to Ethernet ({eth_iface}, {eth_share_cidr}).",
+        }
+
+    if target_dir == "eth_to_wifi":
+        _teardown_eth_nat(eth_iface)
+        _ensure_hotspot_ap_up(meta, allow_open_fallback=allow_open_fallback)
+        _apply_nat_iptables(wifi_iface, eth_iface)
+        return {
+            "ok": True,
+            "activeDirection": "eth_to_wifi",
+            "message": f"NAT active: sharing Ethernet ({eth_iface}) internet over Wi-Fi Hotspot ({meta['ssid']}).",
+        }
+
+    # Neither NAT direction can/should be active right now
+    _teardown_eth_nat(eth_iface)
+    _clear_nat_iptables()
+    _set_ip_forwarding(False)
+
+    # Check if there are NO active client connections at all -> default to Wi-Fi AP mode
+    eth_state, eth_conn = _device_state(eth_iface)
+    wifi_state, wifi_conn = _device_state(wifi_iface)
+    has_eth_client = eth_state == "connected" and eth_conn not in {"", ETH_NAT_PROFILE_NAME}
+    has_wifi_client = wifi_state == "connected" and wifi_conn not in {"", HOTSPOT_PROFILE_NAME}
+
+    if not has_eth_client and not has_wifi_client and auto_fallback:
+        _ensure_hotspot_ap_up(meta, allow_open_fallback=True)
+        _set_ip_forwarding(False)
+        return {
+            "ok": True,
+            "activeDirection": "none",
+            "fallbackApStarted": True,
+            "message": f"No Ethernet or Wi-Fi connection detected; started fallback Wi-Fi AP '{meta['ssid']}'.",
+        }
+
+    if wifi_to_eth and not wifi_internet and not eth_to_wifi:
+        return {
+            "ok": True,
+            "activeDirection": "none",
+            "message": "Saved Wi-Fi -> eth0 NAT policy. It will activate automatically once Wi-Fi connects to the internet.",
+        }
+    if eth_to_wifi and not eth_internet and not wifi_to_eth:
+        return {
+            "ok": True,
+            "activeDirection": "none",
+            "message": "Saved eth0 -> Wi-Fi AP NAT policy. It will activate automatically once eth0 connects to the internet.",
+        }
+    if wifi_to_eth or eth_to_wifi:
+        return {
+            "ok": True,
+            "activeDirection": "none",
+            "message": "Saved NAT sharing preferences. Waiting for an eligible internet uplink.",
+        }
+    return {
+        "ok": True,
+        "activeDirection": "none",
+        "message": "NAT internet sharing disabled.",
+    }
+
+
+def _action_nat_config(payload: dict[str, Any]) -> dict[str, Any]:
+    meta = _load_hotspot_meta()
+    prev_w2e = bool(meta.get("natWifiToEth", False))
+    prev_e2w = bool(meta.get("natEthToWifi", False))
+
+    wifi_to_eth = (
+        bool(payload["wifiToEthEnabled"])
+        if "wifiToEthEnabled" in payload and payload["wifiToEthEnabled"] is not None
+        else prev_w2e
+    )
+    eth_to_wifi = (
+        bool(payload["ethToWifiEnabled"])
+        if "ethToWifiEnabled" in payload and payload["ethToWifiEnabled"] is not None
+        else prev_e2w
+    )
+    eth_share_cidr = _validate_cidr(payload.get("ethShareCidr") or meta.get("ethShareCidr") or "10.42.1.1/24")
+
+    # Ensure ethShareCidr does not overlap with Hotspot AP subnet
+    hs_net = ipaddress.IPv4Interface(meta.get("cidr") or "10.42.0.1/24").network
+    eth_net = ipaddress.IPv4Interface(eth_share_cidr).network
+    if hs_net.overlaps(eth_net):
+        raise ValueError(
+            f"Ethernet NAT subnet ({eth_share_cidr}) overlaps with Wi-Fi Hotspot subnet ({meta.get('cidr')})."
+        )
+
+    auto_fallback = (
+        bool(payload["autoFallbackOnBoot"])
+        if "autoFallbackOnBoot" in payload and payload["autoFallbackOnBoot"] is not None
+        else bool(meta.get("autoFallbackOnBoot", True))
+    )
+
+    meta.update(
+        {
+            "natWifiToEth": wifi_to_eth,
+            "natEthToWifi": eth_to_wifi,
+            "ethShareCidr": eth_share_cidr,
+            "autoFallbackOnBoot": auto_fallback,
+        }
+    )
+    _save_hotspot_meta(meta)
+
+    preferred: str | None = None
+    if wifi_to_eth and not prev_w2e:
+        preferred = "wifi_to_eth"
+    elif eth_to_wifi and not prev_e2w:
+        preferred = "eth_to_wifi"
+
+    return _reconcile_nat_and_fallback(meta, preferred_direction=preferred, allow_open_fallback=True)
+
+
+def _action_boot_reconcile(_payload: dict[str, Any]) -> dict[str, Any]:
+    meta = _load_hotspot_meta()
+    return _reconcile_nat_and_fallback(meta, preferred_direction=None, allow_open_fallback=True)
 
 
 def main() -> int:
@@ -498,6 +932,8 @@ def main() -> int:
             "hotspot_config": _action_hotspot_config,
             "hotspot_start": _action_hotspot_start,
             "hotspot_stop": _action_hotspot_stop,
+            "nat_config": _action_nat_config,
+            "boot_reconcile": _action_boot_reconcile,
         }
         handler = dispatch.get(action)
         if handler is None:
