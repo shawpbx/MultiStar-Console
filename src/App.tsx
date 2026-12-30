@@ -622,7 +622,14 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'install' && <ArchitectureView />}
+          {activeTab === 'install' && (
+            <ArchitectureView
+              updateState={updateState}
+              updateBusy={updateBusy}
+              onGitHubUpdate={handleGitHubUpdate}
+              onCheckUpdate={fetchUpdateState}
+            />
+          )}
         </main>
       </div>
     </div>
