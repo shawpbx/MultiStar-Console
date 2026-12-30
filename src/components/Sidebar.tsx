@@ -269,7 +269,7 @@ export function Sidebar({
         <div className="flex items-baseline justify-between gap-2">
           <span className="text-slate-500">DMR ID</span>
           <span className="font-mono text-slate-300 tabular-nums">
-            {config ? config.dmrId : '—'}
+            {config ? (config.dmrIdSuffix ? `${config.dmrId}${config.dmrIdSuffix}` : config.dmrId) : '—'}
           </span>
         </div>
         <div className="flex items-baseline justify-between gap-2">

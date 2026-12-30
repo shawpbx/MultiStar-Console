@@ -220,6 +220,7 @@ export interface MmdvmConfig {
   callsign: string;
   ysfSuffix: string;
   dmrId: number;
+  dmrIdSuffix: string;
   duplex: boolean;
   display: 'None' | 'OLED';
   timeout: number;

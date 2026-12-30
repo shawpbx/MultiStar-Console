@@ -303,6 +303,7 @@ class MmdvmConfigPayload(BaseModel):
     callsign: str = Field(..., min_length=3, max_length=12)
     ysfSuffix: str = Field("", max_length=4)
     dmrId: int = Field(..., ge=1, le=16777215)
+    dmrIdSuffix: str = Field("", max_length=2)
     duplex: bool = False
     display: Literal["None", "OLED"] = "None"
     timeout: int = Field(180, ge=0, le=3600)
@@ -335,6 +336,14 @@ class MmdvmConfigPayload(BaseModel):
         cleaned = v.strip().upper()
         if cleaned and not re.match(r"^[A-Z0-9]{1,4}$", cleaned):
             raise ValueError("YSF Suffix must be blank or 1-4 alphanumeric characters (A-Z, 0-9).")
+        return cleaned
+
+    @field_validator("dmrIdSuffix")
+    @classmethod
+    def validate_dmr_id_suffix(cls, v: str) -> str:
+        cleaned = v.strip()
+        if cleaned and not re.match(r"^[0-9]{2}$", cleaned):
+            raise ValueError("DMR ID Suffix (ESSID) must be blank or two digits (00-99).")
         return cleaned
 
     @field_validator("location", "description")
@@ -409,11 +418,20 @@ def read_config_dict() -> dict:
         except configparser.Error:
             ysf_suffix = ""
 
+    raw_id_str = parser.get("General", "Id", fallback="1234567").strip()
+    dmr_id_suffix = ""
+    if raw_id_str.isdigit() and len(raw_id_str) >= 8 and int(raw_id_str) > 16777215:
+        dmr_id_val = int(raw_id_str[:-2])
+        dmr_id_suffix = raw_id_str[-2:]
+    else:
+        dmr_id_val = _get_int(parser, "General", "Id", 1234567)
+
     return {
         "iniPath": str(MMDVM_INI_PATH),
         "callsign": parser.get("General", "Callsign", fallback="N0CALL").strip(),
         "ysfSuffix": ysf_suffix,
-        "dmrId": _get_int(parser, "General", "Id", 1234567),
+        "dmrId": dmr_id_val,
+        "dmrIdSuffix": dmr_id_suffix,
         "duplex": _get_bool(parser, "General", "Duplex", False),
         "display": display_mode,
         "timeout": _get_int(parser, "General", "Timeout", 180),
@@ -493,10 +511,12 @@ def write_config_preserving_comments(payload: MmdvmConfigPayload) -> None:
     elif payload.dmrNetwork.password:
         dmr_net_updates["Password"] = payload.dmrNetwork.password
 
+    effective_dmr_id = f"{payload.dmrId}{payload.dmrIdSuffix}" if payload.dmrIdSuffix else str(payload.dmrId)
+
     updates: dict[str, dict[str, str]] = {
         "General": {
             "Callsign": payload.callsign,
-            "Id": str(payload.dmrId),
+            "Id": effective_dmr_id,
             "Duplex": "1" if payload.duplex else "0",
             "Display": payload.display,
             "Timeout": str(payload.timeout),
@@ -653,11 +673,12 @@ def _patch_ini_file(
 def _sync_gateway_station_identity(payload: MmdvmConfigPayload) -> None:
     """Keep YSFGateway, DGIdGateway, P25Gateway, and NXDNGateway station identity aligned with MMDVM.ini."""
     cfg_dir = MMDVM_INI_PATH.parent
+    effective_dmr_id = f"{payload.dmrId}{payload.dmrIdSuffix}" if payload.dmrIdSuffix else str(payload.dmrId)
     ysf_identity = {
         "General": {
             "Callsign": payload.callsign,
             "Suffix": payload.ysfSuffix,
-            "Id": str(payload.dmrId),
+            "Id": effective_dmr_id,
         },
         "Info": {
             "RXFrequency": str(payload.rxFrequency),

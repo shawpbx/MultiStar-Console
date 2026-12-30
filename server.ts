@@ -420,11 +420,20 @@ function readConfigFromDisk() {
     }
   }
 
+  const rawIdStr = (s['General']?.['Id'] || '1234567').trim();
+  let dmrIdVal = getInt('General', 'Id', 1234567);
+  let dmrIdSuffix = '';
+  if (/^\d{8,9}$/.test(rawIdStr) && Number.parseInt(rawIdStr, 10) > 16777215) {
+    dmrIdVal = Number.parseInt(rawIdStr.slice(0, -2), 10);
+    dmrIdSuffix = rawIdStr.slice(-2);
+  }
+
   return {
     iniPath: MMDVM_INI_PATH,
     callsign: s['General']?.['Callsign'] || 'N0CALL',
     ysfSuffix,
-    dmrId: getInt('General', 'Id', 1234567),
+    dmrId: dmrIdVal,
+    dmrIdSuffix,
     duplex: getBool('General', 'Duplex', false),
     display: displayMode,
     timeout: getInt('General', 'Timeout', 180),
@@ -507,6 +516,11 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
   if (!Number.isInteger(dmrId) || dmrId < 1 || dmrId > 16777215) {
     throw new Error('DMR ID must be an integer between 1 and 16777215.');
   }
+  const dmrIdSuffix = sanitizeIniString(body.dmrIdSuffix ?? '', 2);
+  if (dmrIdSuffix && !/^[0-9]{2}$/.test(dmrIdSuffix)) {
+    throw new Error('DMR ID Suffix (ESSID) must be blank or two digits (00-99).');
+  }
+  const effectiveDmrId = dmrIdSuffix ? `${dmrId}${dmrIdSuffix}` : String(dmrId);
   const rxFrequency = Number(body.rxFrequency);
   const txFrequency = Number(body.txFrequency);
   if (!Number.isInteger(rxFrequency) || rxFrequency < 50_000_000 || rxFrequency > 1_300_000_000) {
@@ -594,7 +608,7 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
   const updates: Record<string, Record<string, string>> = {
     General: {
       Callsign: callsign,
-      Id: String(dmrId),
+      Id: effectiveDmrId,
       Duplex: duplex ? '1' : '0',
       Display: displayMode,
       Timeout: String(timeout),
@@ -703,7 +717,7 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
     General: {
       Callsign: callsign,
       Suffix: ysfSuffix,
-      Id: String(dmrId),
+      Id: effectiveDmrId,
     },
     Info: {
       RXFrequency: String(rxFrequency),

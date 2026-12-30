@@ -624,6 +624,11 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
       setValidationError('DMR ID must be an integer between 1 and 16777215.');
       return;
     }
+    const cleanedDmrIdSuffix = (form.dmrIdSuffix ?? '').trim();
+    if (cleanedDmrIdSuffix && !/^[0-9]{2}$/.test(cleanedDmrIdSuffix)) {
+      setValidationError('DMR ID Suffix (ESSID) must be None or two digits (00–99).');
+      return;
+    }
     if (form.rxFrequency < 50_000_000 || form.rxFrequency > 1_300_000_000) {
       setValidationError('RX Frequency must be in Hz between 50,000,000 and 1,300,000,000.');
       return;
@@ -655,6 +660,7 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
           ...form,
           callsign: cleanedCallsign,
           ysfSuffix: cleanedYsfSuffix,
+          dmrIdSuffix: cleanedDmrIdSuffix,
           modem: { ...form.modem, uartPort: cleanedPort },
           dmrNetwork: {
             ...dmrNetFields,
@@ -745,15 +751,25 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
       >
         {/* Section 1: General & Station Identity */}
         <div className="p-6 space-y-5">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-100">Station Identity</h3>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Writes to the <span className="font-mono text-slate-300">[General]</span> section of MMDVM.ini and{' '}
-              <span className="font-mono text-slate-300">Suffix=</span> in YSFGateway.ini.
-            </p>
+          <div className="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">Station Identity</h3>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Writes to the <span className="font-mono text-slate-300">[General]</span> section of MMDVM.ini and{' '}
+                <span className="font-mono text-slate-300">Suffix=</span> in YSFGateway.ini.
+              </p>
+            </div>
+            {form.dmrId > 0 && (
+              <span className="font-mono text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
+                Active Id:{' '}
+                <span className="text-cyan-300">
+                  {form.dmrIdSuffix ? `${form.dmrId}${form.dmrIdSuffix}` : form.dmrId}
+                </span>
+              </span>
+            )}
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-5">
+          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-5">
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-slate-300">Callsign</span>
               <input
@@ -789,6 +805,25 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                 required
                 className="w-full h-10 px-3 font-mono text-sm tabular-nums bg-[#0B1018] border border-[#243247] rounded-md text-slate-100 focus:outline-none focus:border-cyan-500"
               />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-300">DMR ID Suffix</span>
+              <select
+                value={form.dmrIdSuffix ?? ''}
+                onChange={(e) => updateField('dmrIdSuffix', e.target.value)}
+                className="w-full h-10 px-3 font-mono text-sm tabular-nums bg-[#0B1018] border border-[#243247] rounded-md text-slate-100 focus:outline-none focus:border-cyan-500"
+              >
+                <option value="">None</option>
+                {Array.from({ length: 100 }, (_, i) => {
+                  const code = String(i).padStart(2, '0');
+                  return (
+                    <option key={code} value={code}>
+                      {code}
+                    </option>
+                  );
+                })}
+              </select>
             </label>
 
             <label className="block space-y-1.5">
