@@ -34,6 +34,7 @@ export interface SavedWifiProfile {
   name: string;
   ssid: string;
   autoconnect: boolean;
+  priority: number;
   active: boolean;
   iface: string;
 }
@@ -165,9 +166,9 @@ export class ExpressNetworkManager {
   };
 
   private mockProfiles: SavedWifiProfile[] = [
-    { name: 'Shack-5G', ssid: 'Shack-5G', autoconnect: true, active: true, iface: 'wlan0' },
-    { name: 'FieldPhone-Hotspot', ssid: 'FieldPhone-Hotspot', autoconnect: true, active: false, iface: 'wlan0' },
-    { name: 'Club-Repeater-Site', ssid: 'Club-Repeater-Site', autoconnect: true, active: false, iface: 'wlan0' },
+    { name: 'Shack-5G', ssid: 'Shack-5G', autoconnect: true, priority: 30, active: true, iface: 'wlan0' },
+    { name: 'FieldPhone-Hotspot', ssid: 'FieldPhone-Hotspot', autoconnect: true, priority: 20, active: false, iface: 'wlan0' },
+    { name: 'Club-Repeater-Site', ssid: 'Club-Repeater-Site', autoconnect: true, priority: 10, active: false, iface: 'wlan0' },
   ];
 
   private mockScan: WifiScanNetwork[] = [
@@ -270,7 +271,9 @@ export class ExpressNetworkManager {
         mockMode: true,
         wifiInterface: 'wlan0',
         interfaces: Object.values(this.mockInterfaces).map((i) => ({ ...i, dns: [...i.dns] })),
-        savedWifiProfiles: this.mockProfiles.map((p) => ({ ...p })),
+        savedWifiProfiles: [...this.mockProfiles]
+          .sort((a, b) => b.priority - a.priority || Number(b.active) - Number(a.active) || a.name.localeCompare(b.name))
+          .map((p) => ({ ...p })),
         hotspot: { ...this.mockHotspot },
         nat: {
           ...this.mockNat,
@@ -394,10 +397,11 @@ export class ExpressNetworkManager {
         if (p.name === cleanSsid) found = true;
       }
       if (!found) {
-        this.mockProfiles.unshift({
+        this.mockProfiles.push({
           name: cleanSsid,
           ssid: cleanSsid,
           autoconnect: true,
+          priority: 0,
           active: true,
           iface: 'wlan0',
         });
@@ -443,6 +447,62 @@ export class ExpressNetworkManager {
     }
     const res = await this.invokeHelper({ action: 'wifi_forget', name: clean });
     return { ok: true, message: res.message || `Removed '${clean}'.` };
+  }
+
+  async wifiSetPriority(payload: {
+    order?: unknown;
+    name?: unknown;
+    priority?: unknown;
+  }): Promise<{ ok: boolean; message: string }> {
+    if (payload.order !== undefined) {
+      if (!Array.isArray(payload.order) || payload.order.length === 0 || payload.order.length > 64) {
+        throw new Error('Provide a non-empty list of saved Wi-Fi profiles (max 64).');
+      }
+      const cleanOrder: string[] = [];
+      const seen = new Set<string>();
+      for (const item of payload.order) {
+        const cleanName = String(item || '').trim();
+        if (!cleanName) throw new Error('Wi-Fi profile name cannot be empty.');
+        if (seen.has(cleanName)) throw new Error(`Duplicate Wi-Fi profile '${cleanName}' in priority list.`);
+        seen.add(cleanName);
+        cleanOrder.push(cleanName);
+      }
+      if (this.mockMode) {
+        const byName = new Map(this.mockProfiles.map((p) => [p.name, p]));
+        for (const n of cleanOrder) {
+          if (!byName.has(n)) throw new Error(`Saved Wi-Fi profile '${n}' not found.`);
+        }
+        const total = cleanOrder.length;
+        cleanOrder.forEach((profName, idx) => {
+          const target = byName.get(profName);
+          if (target) target.priority = Math.min(999, (total - idx) * 10);
+        });
+        return {
+          ok: true,
+          message: `Updated Wi-Fi connection priority order (${cleanOrder[0]} is #1) (Mock Mode).`,
+        };
+      }
+      const res = await this.invokeHelper({ action: 'wifi_priority', order: cleanOrder });
+      return { ok: true, message: res.message || 'Updated Wi-Fi priority order.' };
+    }
+
+    const clean = String(payload.name || '').trim();
+    if (!clean) throw new Error('Profile name is required.');
+    if (typeof payload.priority === 'boolean' || payload.priority === null || payload.priority === undefined) {
+      throw new Error('Wi-Fi priority must be an integer between -999 and 999.');
+    }
+    const prioNum = Number(payload.priority);
+    if (!Number.isInteger(prioNum) || prioNum < -999 || prioNum > 999) {
+      throw new Error('Wi-Fi priority must be an integer between -999 and 999.');
+    }
+    if (this.mockMode) {
+      const target = this.mockProfiles.find((p) => p.name === clean);
+      if (!target) throw new Error(`Saved Wi-Fi profile '${clean}' not found.`);
+      target.priority = prioNum;
+      return { ok: true, message: `Set Wi-Fi priority for '${clean}' to ${prioNum} (Mock Mode).` };
+    }
+    const res = await this.invokeHelper({ action: 'wifi_priority', name: clean, priority: prioNum });
+    return { ok: true, message: res.message || `Set Wi-Fi priority for '${clean}' to ${prioNum}.` };
   }
 
   async configureInterfaceIpv4(payload: {

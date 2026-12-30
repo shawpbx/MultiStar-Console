@@ -4673,6 +4673,20 @@ async function startServer() {
     }
   });
 
+  app.post('/api/network/wifi/priority', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await networkManager.wifiSetPriority({
+        order: 'order' in body ? body.order : undefined,
+        name: 'name' in body ? body.name : undefined,
+        priority: 'priority' in body ? body.priority : undefined,
+      });
+      res.json({ ok: true, message: result.message, network: await networkManager.getStatus() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to update Wi-Fi priority.' });
+    }
+  });
+
   app.post('/api/network/interface/ipv4', async (req: Request, res: Response) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};

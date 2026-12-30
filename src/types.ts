@@ -632,6 +632,7 @@ export interface SavedWifiProfile {
   name: string;
   ssid: string;
   autoconnect: boolean;
+  priority: number;
   active: boolean;
   iface: string;
 }

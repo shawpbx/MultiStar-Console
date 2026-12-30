@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeftRight,
+  ArrowUp,
   Cable,
+  Check,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -17,6 +20,7 @@ import {
   Trash2,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import type {
   NetworkInterfaceItem,
@@ -59,6 +63,8 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
   const [connectPassword, setConnectPassword] = useState('');
   const [showWifiPass, setShowWifiPass] = useState(false);
   const [forgetConfirm, setForgetConfirm] = useState<string | null>(null);
+  const [editingPriorityName, setEditingPriorityName] = useState<string | null>(null);
+  const [editingPriorityValue, setEditingPriorityValue] = useState<string>('');
 
   // Wi-Fi Hotspot AP form state
   const [apSsid, setApSsid] = useState('MultiStar-Hotspot');
@@ -237,6 +243,58 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
       onNotify('success', json.message || `Removed saved Wi-Fi profile ${name}.`);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to forget Wi-Fi profile.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleWifiReorder = async (index: number, direction: 'up' | 'down') => {
+    const list = data?.savedWifiProfiles || [];
+    const targetIdx = direction === 'up' ? index - 1 : index + 1;
+    if (targetIdx < 0 || targetIdx >= list.length) return;
+    const reordered = list.map((p) => p.name);
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(targetIdx, 0, moved);
+
+    setBusyKey(`wifi:priority:${moved}`);
+    try {
+      const res = await fetch('/api/network/wifi/priority', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order: reordered }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Failed to update Wi-Fi priority order.');
+      if (json.network) syncFromResponse(json.network as NetworkStatusResponse);
+      setEditingPriorityName(null);
+      onNotify('success', json.message || 'Updated Wi-Fi connection priority order.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to update Wi-Fi priority order.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleWifiSetPriority = async (name: string) => {
+    const parsed = Number.parseInt(editingPriorityValue.trim(), 10);
+    if (!Number.isInteger(parsed) || parsed < -999 || parsed > 999) {
+      onNotify('error', 'Priority must be a whole number between -999 and 999.');
+      return;
+    }
+    setBusyKey(`wifi:priority:${name}`);
+    try {
+      const res = await fetch('/api/network/wifi/priority', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, priority: parsed }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || `Failed to set priority for ${name}.`);
+      if (json.network) syncFromResponse(json.network as NetworkStatusResponse);
+      setEditingPriorityName(null);
+      onNotify('success', json.message || `Updated priority for ${name} to ${parsed}.`);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to update Wi-Fi priority.');
     } finally {
       setBusyKey(null);
     }
@@ -1353,8 +1411,15 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
 
             {/* Saved Wi-Fi Profiles */}
             <div className="space-y-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Saved Wi-Fi Profiles ({data?.savedWifiProfiles.length || 0})
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Saved Wi-Fi Profiles ({data?.savedWifiProfiles.length || 0})
+                </div>
+                {(data?.savedWifiProfiles || []).length > 1 && (
+                  <span className="text-[11px] text-slate-500">
+                    Higher priority (#1 first) connects automatically when multiple networks are in range.
+                  </span>
+                )}
               </div>
               {(data?.savedWifiProfiles || []).length === 0 ? (
                 <div className="p-3.5 rounded-md border border-[#1F2A3C] bg-[#0B1019] text-xs text-slate-500">
@@ -1362,63 +1427,148 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
                 </div>
               ) : (
                 <div className="divide-y divide-[#1F2A3C] border border-[#1F2A3C] rounded-md bg-[#0B1019]">
-                  {data?.savedWifiProfiles.map((prof) => (
-                    <div
-                      key={prof.name}
-                      className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="min-w-0 flex items-center gap-2">
-                        <Wifi className={`h-3.5 w-3.5 shrink-0 ${prof.active ? 'text-emerald-400' : 'text-slate-500'}`} />
-                        <span className="font-mono text-slate-100 truncate">{prof.ssid}</span>
-                        {prof.active && (
-                          <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-emerald-950/60 text-emerald-300 border border-emerald-500/30">
-                            Active
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {!prof.active && (
-                          <button
-                            type="button"
-                            disabled={busyKey !== null}
-                            onClick={() => void handleWifiActivate(prof.name)}
-                            className="px-2.5 py-1 text-[11px] font-medium rounded border border-[#243247] bg-[#111722] text-slate-200 hover:border-cyan-500/40 disabled:opacity-50"
+                  {(data?.savedWifiProfiles || []).map((prof, idx, arr) => {
+                    const isEditingPrio = editingPriorityName === prof.name;
+                    const prioVal = typeof prof.priority === 'number' ? prof.priority : 0;
+                    return (
+                      <div
+                        key={prof.name}
+                        className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span
+                            title={`Auto-connect rank #${idx + 1} (NetworkManager priority ${prioVal})`}
+                            className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border tabular-nums shrink-0 ${
+                              idx === 0
+                                ? 'bg-cyan-950/60 text-cyan-300 border-cyan-500/35'
+                                : 'bg-[#111722] text-slate-400 border-[#243247]'
+                            }`}
                           >
-                            {busyKey === `wifi:activate:${prof.name}` ? 'Joining...' : 'Connect'}
-                          </button>
-                        )}
-                        {forgetConfirm === prof.name ? (
-                          <div className="flex items-center gap-1">
+                            #{idx + 1}
+                          </span>
+                          <Wifi className={`h-3.5 w-3.5 shrink-0 ${prof.active ? 'text-emerald-400' : 'text-slate-500'}`} />
+                          <span className="font-mono text-slate-100 truncate">{prof.ssid}</span>
+                          {prof.active && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-emerald-950/60 text-emerald-300 border border-emerald-500/30">
+                              Active
+                            </span>
+                          )}
+                          {isEditingPrio ? (
+                            <div className="inline-flex items-center gap-1 ml-1">
+                              <input
+                                type="number"
+                                min={-999}
+                                max={999}
+                                value={editingPriorityValue}
+                                onChange={(e) => setEditingPriorityValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') void handleWifiSetPriority(prof.name);
+                                  if (e.key === 'Escape') setEditingPriorityName(null);
+                                }}
+                                aria-label={`Priority value for ${prof.name}`}
+                                className="w-16 px-1.5 py-0.5 text-[11px] font-mono tabular-nums rounded bg-[#090D14] border border-cyan-500/50 text-slate-100 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={busyKey !== null}
+                                onClick={() => void handleWifiSetPriority(prof.name)}
+                                aria-label={`Save priority for ${prof.name}`}
+                                className="p-1 rounded border border-emerald-500/40 bg-emerald-950/50 text-emerald-300 hover:bg-emerald-900/50 disabled:opacity-50"
+                              >
+                                <Check className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingPriorityName(null)}
+                                aria-label="Cancel priority edit"
+                                className="p-1 rounded border border-[#243247] text-slate-400 hover:text-slate-200"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
+                          ) : (
                             <button
                               type="button"
                               disabled={busyKey !== null}
-                              onClick={() => void handleWifiForget(prof.name)}
-                              className="px-2 py-1 text-[11px] font-medium rounded bg-rose-950/60 border border-rose-500/40 text-rose-200 hover:bg-rose-900/60"
+                              onClick={() => {
+                                setEditingPriorityName(prof.name);
+                                setEditingPriorityValue(String(prioVal));
+                              }}
+                              title="Click to edit numeric NetworkManager priority (-999 to 999)"
+                              className="px-1.5 py-0.5 text-[10px] font-mono tabular-nums rounded border border-[#1F2A3C] bg-[#0D121B] text-slate-400 hover:text-cyan-300 hover:border-cyan-500/40 disabled:opacity-50 shrink-0"
                             >
-                              Confirm
+                              Pri {prioVal}
                             </button>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {arr.length > 1 && (
+                            <div className="inline-flex items-center rounded border border-[#243247] bg-[#111722] overflow-hidden">
+                              <button
+                                type="button"
+                                disabled={busyKey !== null || idx === 0}
+                                onClick={() => void handleWifiReorder(idx, 'up')}
+                                title={`Increase priority for ${prof.ssid}`}
+                                aria-label={`Move ${prof.name} up in priority`}
+                                className="p-1 text-slate-300 hover:text-cyan-300 hover:bg-[#192334] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-slate-300"
+                              >
+                                <ArrowUp className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyKey !== null || idx === arr.length - 1}
+                                onClick={() => void handleWifiReorder(idx, 'down')}
+                                title={`Decrease priority for ${prof.ssid}`}
+                                aria-label={`Move ${prof.name} down in priority`}
+                                className="p-1 border-l border-[#243247] text-slate-300 hover:text-cyan-300 hover:bg-[#192334] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-slate-300"
+                              >
+                                <ArrowDown className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          )}
+                          {!prof.active && (
                             <button
                               type="button"
-                              onClick={() => setForgetConfirm(null)}
-                              className="px-2 py-1 text-[11px] rounded border border-[#243247] text-slate-400 hover:text-slate-200"
+                              disabled={busyKey !== null}
+                              onClick={() => void handleWifiActivate(prof.name)}
+                              className="px-2.5 py-1 text-[11px] font-medium rounded border border-[#243247] bg-[#111722] text-slate-200 hover:border-cyan-500/40 disabled:opacity-50"
                             >
-                              Cancel
+                              {busyKey === `wifi:activate:${prof.name}` ? 'Joining...' : 'Connect'}
                             </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={busyKey !== null}
-                            onClick={() => setForgetConfirm(prof.name)}
-                            aria-label={`Forget ${prof.name}`}
-                            className="p-1.5 text-slate-400 hover:text-rose-400 rounded border border-transparent hover:border-rose-500/30"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
+                          )}
+                          {forgetConfirm === prof.name ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={busyKey !== null}
+                                onClick={() => void handleWifiForget(prof.name)}
+                                className="px-2 py-1 text-[11px] font-medium rounded bg-rose-950/60 border border-rose-500/40 text-rose-200 hover:bg-rose-900/60"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setForgetConfirm(null)}
+                                className="px-2 py-1 text-[11px] rounded border border-[#243247] text-slate-400 hover:text-slate-200"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busyKey !== null}
+                              onClick={() => setForgetConfirm(prof.name)}
+                              aria-label={`Forget ${prof.name}`}
+                              className="p-1.5 text-slate-400 hover:text-rose-400 rounded border border-transparent hover:border-rose-500/30"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

@@ -4227,6 +4227,26 @@ async def api_wifi_forget(request: Request):
     return {"ok": True, "message": res.get("message", "Removed Wi-Fi profile."), "network": status}
 
 
+@app.post("/api/network/wifi/priority")
+async def api_wifi_priority(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        res = await asyncio.to_thread(
+            network_service.wifi_set_priority,
+            order=body.get("order") if "order" in body else None,
+            name=str(body.get("name") or "") if "name" in body else None,
+            priority=body.get("priority"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    status = await asyncio.to_thread(network_service.get_status)
+    return {"ok": True, "message": res.get("message", "Updated Wi-Fi priority."), "network": status}
+
+
 @app.post("/api/network/interface/ipv4")
 async def api_configure_interface_ipv4(request: Request):
     body = await request.json()

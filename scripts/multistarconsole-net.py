@@ -93,6 +93,18 @@ def _validate_profile(name: Any) -> str:
     return val
 
 
+def _validate_priority(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise ValueError("Wi-Fi priority must be an integer between -999 and 999.")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Wi-Fi priority must be an integer between -999 and 999.") from exc
+    if val < -999 or val > 999:
+        raise ValueError("Wi-Fi priority must be between -999 and 999.")
+    return val
+
+
 def _validate_cidr(cidr: Any) -> str:
     val = str(cidr or "").strip()
     try:
@@ -580,6 +592,60 @@ def _action_wifi_forget(payload: dict[str, Any]) -> dict[str, Any]:
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or f"Unable to forget '{name}'.").strip())
     return {"ok": True, "message": f"Removed saved Wi-Fi profile '{name}'."}
+
+
+def _verify_wifi_client_profile(name: str) -> None:
+    if name in {HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME, ETH_SETUP_PROFILE_NAME}:
+        raise ValueError("Cannot modify priority of a managed Hotspot or Ethernet profile here.")
+    if not _profile_exists(name):
+        raise ValueError(f"Saved Wi-Fi profile '{name}' was not found.")
+    type_proc = _run_nmcli(["-g", "connection.type", "connection", "show", name], timeout=8)
+    conn_type = (type_proc.stdout or "").strip().lower()
+    if conn_type != "802-11-wireless":
+        raise ValueError(f"Profile '{name}' is not a saved Wi-Fi network.")
+
+
+def _action_wifi_priority(payload: dict[str, Any]) -> dict[str, Any]:
+    order = payload.get("order")
+    if order is not None:
+        if not isinstance(order, list) or not order or len(order) > 64:
+            raise ValueError("Provide a non-empty list of saved Wi-Fi profiles (max 64).")
+        clean_order: list[str] = []
+        seen: set[str] = set()
+        for item in order:
+            name = _validate_profile(item)
+            if name in seen:
+                raise ValueError(f"Duplicate Wi-Fi profile '{name}' in priority list.")
+            seen.add(name)
+            _verify_wifi_client_profile(name)
+            clean_order.append(name)
+
+        total = len(clean_order)
+        for idx, name in enumerate(clean_order):
+            prio = min(999, (total - idx) * 10)
+            proc = _run_nmcli(
+                ["connection", "modify", name, "connection.autoconnect-priority", str(prio)],
+                timeout=12,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    (proc.stderr or proc.stdout or f"Unable to update priority for '{name}'.").strip()
+                )
+        return {
+            "ok": True,
+            "message": f"Updated Wi-Fi connection priority order ({clean_order[0]} is #1).",
+        }
+
+    name = _validate_profile(payload.get("name"))
+    prio = _validate_priority(payload.get("priority"))
+    _verify_wifi_client_profile(name)
+    proc = _run_nmcli(
+        ["connection", "modify", name, "connection.autoconnect-priority", str(prio)],
+        timeout=12,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or f"Unable to set priority for '{name}'.").strip())
+    return {"ok": True, "message": f"Set Wi-Fi priority for '{name}' to {prio}."}
 
 
 def _action_interface_ipv4(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1101,6 +1167,7 @@ def main() -> int:
             "wifi_connect": _action_wifi_connect,
             "wifi_activate": _action_wifi_activate,
             "wifi_forget": _action_wifi_forget,
+            "wifi_priority": _action_wifi_priority,
             "wifi_client_mode": _action_wifi_client_mode,
             "interface_ipv4": _action_interface_ipv4,
             "hotspot_config": _action_hotspot_config,

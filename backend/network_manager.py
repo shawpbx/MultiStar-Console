@@ -92,9 +92,9 @@ class NetworkManagerService:
             },
         }
         self._mock_profiles: list[dict[str, Any]] = [
-            {"name": "Shack-5G", "ssid": "Shack-5G", "autoconnect": True, "active": True, "iface": "wlan0"},
-            {"name": "FieldPhone-Hotspot", "ssid": "FieldPhone-Hotspot", "autoconnect": True, "active": False, "iface": "wlan0"},
-            {"name": "Club-Repeater-Site", "ssid": "Club-Repeater-Site", "autoconnect": True, "active": False, "iface": "wlan0"},
+            {"name": "Shack-5G", "ssid": "Shack-5G", "autoconnect": True, "priority": 30, "active": True, "iface": "wlan0"},
+            {"name": "FieldPhone-Hotspot", "ssid": "FieldPhone-Hotspot", "autoconnect": True, "priority": 20, "active": False, "iface": "wlan0"},
+            {"name": "Club-Repeater-Site", "ssid": "Club-Repeater-Site", "autoconnect": True, "priority": 10, "active": False, "iface": "wlan0"},
         ]
         self._mock_scan: list[dict[str, Any]] = [
             {"ssid": "Shack-5G", "signal": 82, "security": "WPA2", "inUse": True, "band": "5 GHz", "freqMhz": 5180},
@@ -256,7 +256,10 @@ class NetworkManagerService:
                 "mockMode": True,
                 "wifiInterface": "wlan0",
                 "interfaces": interfaces,
-                "savedWifiProfiles": list(self._mock_profiles),
+                "savedWifiProfiles": sorted(
+                    [dict(p) for p in self._mock_profiles],
+                    key=lambda p: (-int(p.get("priority", 0)), not bool(p.get("active")), str(p.get("name", "")).lower()),
+                ),
                 "hotspot": dict(self._mock_hotspot),
                 "nat": {
                     **self._mock_nat,
@@ -424,17 +427,34 @@ class NetworkManagerService:
         saved_profiles: list[dict[str, Any]] = []
         hotspot_profile_exists = False
         c_proc = subprocess.run(
-            [nmcli, "-t", "-f", "NAME,TYPE,AUTOCONNECT,DEVICE", "connection", "show"],
+            [nmcli, "-t", "-f", "NAME,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,DEVICE", "connection", "show"],
             capture_output=True,
             text=True,
             timeout=8,
             shell=False,
         )
+        has_prio_col = c_proc.returncode == 0
+        if not has_prio_col:
+            c_proc = subprocess.run(
+                [nmcli, "-t", "-f", "NAME,TYPE,AUTOCONNECT,DEVICE", "connection", "show"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                shell=False,
+            )
         for line in (c_proc.stdout or "").splitlines():
             parts = _split_nmcli_escaped(line)
-            if len(parts) < 4:
+            if has_prio_col and len(parts) >= 5:
+                name, ctype, autoconn, prio_raw, cdev = parts[0], parts[1], parts[2], parts[3], parts[4]
+                try:
+                    priority_val = int(prio_raw)
+                except ValueError:
+                    priority_val = 0
+            elif len(parts) >= 4:
+                name, ctype, autoconn, cdev = parts[0], parts[1], parts[2], parts[3]
+                priority_val = 0
+            else:
                 continue
-            name, ctype, autoconn, cdev = parts[0], parts[1], parts[2], parts[3]
             if name == HOTSPOT_PROFILE_NAME:
                 hotspot_profile_exists = True
                 continue
@@ -445,10 +465,12 @@ class NetworkManagerService:
                     "name": name,
                     "ssid": name,
                     "autoconnect": autoconn.lower() == "yes",
+                    "priority": priority_val,
                     "active": name in active_conns,
                     "iface": cdev if cdev and cdev != "--" else (wifi_iface or "wlan0"),
                 }
             )
+        saved_profiles.sort(key=lambda p: (-int(p["priority"]), not bool(p["active"]), str(p["name"]).lower()))
 
         # 3. Hotspot AP status
         meta = self._load_hotspot_meta()
@@ -634,9 +656,15 @@ class NetworkManagerService:
                 if p["name"] == clean_ssid:
                     found = True
             if not found:
-                self._mock_profiles.insert(
-                    0,
-                    {"name": clean_ssid, "ssid": clean_ssid, "autoconnect": True, "active": True, "iface": "wlan0"},
+                self._mock_profiles.append(
+                    {
+                        "name": clean_ssid,
+                        "ssid": clean_ssid,
+                        "autoconnect": True,
+                        "priority": 0,
+                        "active": True,
+                        "iface": "wlan0",
+                    }
                 )
             return {"ok": True, "message": f"Connected wlan0 to '{clean_ssid}' (Mock Mode)."}
 
@@ -663,6 +691,61 @@ class NetworkManagerService:
                 wlan.update({"state": "disconnected", "connected": False, "connectionName": None, "ipv4": None, "cidr": None, "ssid": None, "signal": None})
             return {"ok": True, "message": f"Removed saved Wi-Fi profile '{clean}' (Mock Mode)."}
         return self._invoke_helper({"action": "wifi_forget", "name": clean})
+
+    def wifi_set_priority(
+        self,
+        *,
+        order: list[str] | None = None,
+        name: str | None = None,
+        priority: Any = None,
+    ) -> dict[str, Any]:
+        if order is not None:
+            if not isinstance(order, list) or not order or len(order) > 64:
+                raise ValueError("Provide a non-empty list of saved Wi-Fi profiles (max 64).")
+            clean_order: list[str] = []
+            seen: set[str] = set()
+            for item in order:
+                clean_name = str(item or "").strip()
+                if not clean_name:
+                    raise ValueError("Wi-Fi profile name cannot be empty.")
+                if clean_name in seen:
+                    raise ValueError(f"Duplicate Wi-Fi profile '{clean_name}' in priority list.")
+                seen.add(clean_name)
+                clean_order.append(clean_name)
+
+            if self.mock_mode:
+                by_name = {p["name"]: p for p in self._mock_profiles}
+                missing = [n for n in clean_order if n not in by_name]
+                if missing:
+                    raise ValueError(f"Saved Wi-Fi profile '{missing[0]}' not found.")
+                total = len(clean_order)
+                for idx, prof_name in enumerate(clean_order):
+                    by_name[prof_name]["priority"] = min(999, (total - idx) * 10)
+                return {
+                    "ok": True,
+                    "message": f"Updated Wi-Fi connection priority order ({clean_order[0]} is #1) (Mock Mode).",
+                }
+            return self._invoke_helper({"action": "wifi_priority", "order": clean_order})
+
+        clean = str(name or "").strip()
+        if not clean:
+            raise ValueError("Profile name is required.")
+        if isinstance(priority, bool):
+            raise ValueError("Wi-Fi priority must be an integer between -999 and 999.")
+        try:
+            prio_int = int(priority)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Wi-Fi priority must be an integer between -999 and 999.") from exc
+        if prio_int < -999 or prio_int > 999:
+            raise ValueError("Wi-Fi priority must be between -999 and 999.")
+
+        if self.mock_mode:
+            target = next((p for p in self._mock_profiles if p["name"] == clean), None)
+            if target is None:
+                raise ValueError(f"Saved Wi-Fi profile '{clean}' not found.")
+            target["priority"] = prio_int
+            return {"ok": True, "message": f"Set Wi-Fi priority for '{clean}' to {prio_int} (Mock Mode)."}
+        return self._invoke_helper({"action": "wifi_priority", "name": clean, "priority": prio_int})
 
     def configure_interface_ipv4(
         self,
