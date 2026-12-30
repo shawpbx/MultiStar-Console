@@ -668,6 +668,14 @@ export interface NatStatus {
   wifiInternet: boolean;
 }
 
+export interface EthDirectSetupStatus {
+  enabledOnOffline: boolean;
+  active: boolean;
+  iface: string;
+  cidr: string;
+  ipAddress: string;
+}
+
 export interface NetworkStatusResponse {
   hostname: string;
   nmcliAvailable: boolean;
@@ -677,6 +685,7 @@ export interface NetworkStatusResponse {
   savedWifiProfiles: SavedWifiProfile[];
   hotspot: HotspotStatus;
   nat: NatStatus;
+  ethSetup: EthDirectSetupStatus;
 }
 
 

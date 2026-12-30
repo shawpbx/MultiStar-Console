@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -73,6 +73,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
   // NAT Internet Sharing form state
   const [ethShareCidr, setEthShareCidr] = useState('10.42.1.1/24');
   const [natCidrDirty, setNatCidrDirty] = useState(false);
+  const wifiClientSectionRef = useRef<HTMLElement | null>(null);
 
   const syncFromResponse = useCallback((payload: NetworkStatusResponse, forceHotspotForm = false) => {
     setData(payload);
@@ -311,6 +312,59 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
     }
   };
 
+  const handleEthSetupAction = async (
+    mode: 'start' | 'stop' | 'config',
+    enabled?: boolean,
+  ) => {
+    setBusyKey(`ethsetup:${mode}`);
+    try {
+      const res = await fetch('/api/network/eth-setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode,
+          enabled,
+          cidr: ethShareCidr.trim() || '10.42.1.1/24',
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Failed to update direct eth0 setup mode.');
+      if (json.network) syncFromResponse(json.network as NetworkStatusResponse, true);
+      onNotify('success', json.message || 'Updated direct eth0 setup mode.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to update direct eth0 setup mode.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSwitchToWifiClient = async (scrollToClient = false) => {
+    setBusyKey('wifi:client-mode');
+    setScanning(true);
+    try {
+      const res = await fetch('/api/network/wifi/client-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ iface: data?.wifiInterface || undefined }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Failed to switch Wi-Fi to client mode.');
+      if (Array.isArray(json.networks)) {
+        setScanResults(json.networks as WifiScanNetwork[]);
+      }
+      if (json.network) syncFromResponse(json.network as NetworkStatusResponse, true);
+      onNotify('success', json.message || 'Wi-Fi switched to client mode and scanned nearby networks.');
+      if (scrollToClient) {
+        wifiClientSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to switch Wi-Fi to client mode.');
+    } finally {
+      setScanning(false);
+      setBusyKey(null);
+    }
+  };
+
   const ethIface = useMemo(
     () => data?.interfaces.find((i) => i.type === 'ethernet') || null,
     [data],
@@ -425,6 +479,67 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
         </div>
       )}
 
+      {/* Offline Recovery Banner: Connect via eth0 and configure Wi-Fi as Client */}
+      {data && ((!data.nat?.ethInternet && !data.nat?.wifiInternet) || data.ethSetup?.active) && (
+        <div className="px-4 py-3.5 rounded-lg border border-cyan-500/40 bg-cyan-950/25 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-cyan-100">
+            <Cable className="h-4 w-4 text-cyan-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-semibold text-cyan-200">
+                {data.ethSetup?.active
+                  ? `Direct eth0 Setup Mode Active (${data.ethSetup.ipAddress})`
+                  : 'No Internet Detected — Direct eth0 Setup & Wi-Fi Client Provisioning'}
+              </div>
+              <p className="text-cyan-100/80 leading-relaxed">
+                Plug a computer directly into <code className="font-mono">eth0</code> and open{' '}
+                <code className="font-mono text-cyan-200">
+                  http://{ethIface?.ipv4 || data.ethSetup?.ipAddress || '10.42.1.1'}:{apDashboardPort}
+                </code>{' '}
+                to configure Wi-Fi as a client without needing an internet router.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!data.ethSetup?.active ? (
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void handleEthSetupAction('start', true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-cyan-500/40 bg-[#0D121B] text-cyan-200 hover:bg-cyan-950/50 disabled:opacity-50"
+              >
+                <Cable className="h-3.5 w-3.5" />
+                <span>{busyKey === 'ethsetup:start' ? 'Enabling...' : 'Enable Direct eth0 Setup'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void handleEthSetupAction('stop')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#243247] bg-[#0D121B] text-slate-200 hover:border-rose-500/40 disabled:opacity-50"
+              >
+                <Cable className="h-3.5 w-3.5 text-slate-400" />
+                <span>{busyKey === 'ethsetup:stop' ? 'Restoring...' : 'Return eth0 to DHCP'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={busyKey !== null || (!data.wifiInterface && !data.mockMode)}
+              onClick={() => void handleSwitchToWifiClient(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-cyan-500/20 border border-cyan-400/50 text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-50"
+            >
+              <Wifi className="h-3.5 w-3.5" />
+              <span>
+                {busyKey === 'wifi:client-mode'
+                  ? 'Switching...'
+                  : hotspotActive
+                    ? 'Switch Wi-Fi to Client & Scan'
+                    : 'Configure Wi-Fi Client'}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* NAT Internet Sharing & Default Offline AP Fallback */}
       <section className="bg-[#111722] border border-[#1F2A3C] rounded-lg overflow-hidden">
         <div className="px-5 py-4 border-b border-[#1F2A3C] flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
@@ -482,7 +597,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
         </div>
 
         <div className="p-5 space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
             {/* Switch 1: Wi-Fi Internet -> eth0 NAT */}
             <div className="p-4 rounded-md bg-[#0B1019] border border-[#1F2A3C] flex flex-col justify-between gap-3">
               <div className="flex items-start justify-between gap-3">
@@ -629,6 +744,60 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
                 <span className={data?.hotspot?.autoFallbackOnBoot ? 'text-amber-300' : 'text-slate-500'}>
                   {data?.hotspot?.autoFallbackOnBoot ? 'Enabled (Default)' : 'Disabled'}
                 </span>
+              </div>
+            </div>
+
+            {/* Switch 4: Direct eth0 Offline Setup Access */}
+            <div className="p-4 rounded-md bg-[#0B1019] border border-[#1F2A3C] flex flex-col justify-between gap-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">Direct eth0 Offline Setup</div>
+                  <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                    When no internet is found, serve setup DHCP on <code className="font-mono">eth0</code> so you can plug in and configure Wi-Fi as a client.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Allow direct eth0 setup when offline"
+                  aria-checked={Boolean(data?.ethSetup?.enabledOnOffline)}
+                  disabled={busyKey !== null}
+                  onClick={() =>
+                    void handleEthSetupAction('config', !data?.ethSetup?.enabledOnOffline)
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 disabled:opacity-50 ${
+                    data?.ethSetup?.enabledOnOffline
+                      ? 'bg-cyan-500/25 border-cyan-500/50'
+                      : 'bg-[#111722] border-[#2A3950]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 rounded-full transition-transform ${
+                      data?.ethSetup?.enabledOnOffline
+                        ? 'translate-x-5 bg-cyan-400'
+                        : 'translate-x-1 bg-slate-500'
+                    }`}
+                  />
+                </button>
+              </div>
+              <div className="text-[11px] font-mono text-slate-400 flex items-center justify-between gap-2 pt-2 border-t border-[#1A2434]">
+                <span className={data?.ethSetup?.active ? 'text-cyan-300' : 'text-slate-400'}>
+                  {data?.ethSetup?.active
+                    ? `Active (${data.ethSetup.ipAddress})`
+                    : data?.ethSetup?.enabledOnOffline
+                      ? 'Ready (Fallback)'
+                      : 'Disabled'}
+                </span>
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() =>
+                    void handleEthSetupAction(data?.ethSetup?.active ? 'stop' : 'start', true)
+                  }
+                  className="px-2 py-0.5 text-[10px] font-sans font-medium rounded border border-[#243247] bg-[#111722] text-slate-200 hover:border-cyan-500/40 disabled:opacity-50"
+                >
+                  {data?.ethSetup?.active ? 'Stop' : 'Activate Now'}
+                </button>
               </div>
             </div>
           </div>
@@ -1041,24 +1210,49 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
         </section>
 
         {/* Wi-Fi Client & Saved Networks */}
-        <section className="xl:col-span-7 bg-[#111722] border border-[#1F2A3C] rounded-lg overflow-hidden">
-          <div className="px-5 py-4 border-b border-[#1F2A3C] flex items-center justify-between gap-3">
+        <section
+          ref={wifiClientSectionRef}
+          className="xl:col-span-7 bg-[#111722] border border-[#1F2A3C] rounded-lg overflow-hidden"
+        >
+          <div className="px-5 py-4 border-b border-[#1F2A3C] flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold text-slate-100">Wi-Fi Client &amp; Saved Networks</h2>
               <p className="text-xs text-slate-400 mt-0.5">
                 Scan nearby access points, join a shack or phone hotspot, or manage saved profiles.
               </p>
             </div>
-            <button
-              type="button"
-              disabled={scanning || (!data?.wifiInterface && !data?.mockMode)}
-              onClick={() => void handleWifiScan()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#243247] bg-[#0D121B] text-slate-200 hover:border-cyan-500/40 disabled:opacity-50 whitespace-nowrap"
-            >
-              <Search className={`h-3.5 w-3.5 text-cyan-400 ${scanning ? 'animate-pulse' : ''}`} />
-              <span>{scanning ? 'Scanning...' : 'Scan Wi-Fi'}</span>
-            </button>
+            <div className="flex items-center gap-2">
+              {hotspotActive && (
+                <button
+                  type="button"
+                  disabled={busyKey !== null || (!data?.wifiInterface && !data?.mockMode)}
+                  onClick={() => void handleSwitchToWifiClient(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-cyan-500/40 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Wifi className="h-3.5 w-3.5" />
+                  <span>{busyKey === 'wifi:client-mode' ? 'Switching...' : 'Switch to Client & Scan'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={scanning || (!data?.wifiInterface && !data?.mockMode)}
+                onClick={() => void handleWifiScan()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#243247] bg-[#0D121B] text-slate-200 hover:border-cyan-500/40 disabled:opacity-50 whitespace-nowrap"
+              >
+                <Search className={`h-3.5 w-3.5 text-cyan-400 ${scanning ? 'animate-pulse' : ''}`} />
+                <span>{scanning ? 'Scanning...' : 'Scan Wi-Fi'}</span>
+              </button>
+            </div>
           </div>
+
+          {hotspotActive && (
+            <div className="px-5 py-2.5 bg-cyan-950/20 border-b border-cyan-500/25 text-[11px] text-cyan-200 flex items-center justify-between gap-2">
+              <span>
+                Wi-Fi is currently in Hotspot AP mode. Connected over <code className="font-mono">eth0</code>? Click{' '}
+                <strong>Switch to Client &amp; Scan</strong> to configure Wi-Fi as a client without interrupting Ethernet.
+              </span>
+            </div>
+          )}
 
           <div className="p-5 space-y-5">
             {/* Nearby scan results */}

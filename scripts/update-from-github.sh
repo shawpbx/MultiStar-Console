@@ -284,16 +284,21 @@ EOF
 fi
 systemctl daemon-reload
 systemctl enable multistarconsole-hotspot-fallback.service 2>/dev/null || true
-# Do not auto-start YSFGateway, P25Gateway, or NXDNGateway on boot; keep DGIdGateway & YSFParrot enabled
-systemctl disable --now ysfgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true
+# Disable DGIdGateway, P25Gateway, and NXDNGateway by default on boot;
+# keep YSFGateway & YSFParrot enabled for direct YSF + DMR monitoring.
+systemctl disable --now dgidgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true
+if [[ -f /etc/mmdvmhost/YSFGateway.ini ]]; then
+  sed -i 's/^[[:space:]]*RptPort[[:space:]]*=.*/RptPort=3200/' /etc/mmdvmhost/YSFGateway.ini || true
+  sed -i 's/^[[:space:]]*LocalPort[[:space:]]*=.*/LocalPort=4200/' /etc/mmdvmhost/YSFGateway.ini || true
+fi
+if [[ -x /usr/local/bin/YSFGateway ]]; then
+  systemctl enable --now ysfgateway.service 2>/dev/null || true
+fi
 if [[ -x /usr/local/bin/YSFParrot ]]; then
   systemctl enable --now ysfparrot.service 2>/dev/null || true
 fi
-if [[ -x /usr/local/bin/DGIdGateway ]]; then
-  systemctl enable --now dgidgateway.service 2>/dev/null || true
-fi
-# Enable & start all configured per-DG-ID bridge instances at boot (ysf2dmr/ysf2p25/ysf2nxdn)
-if [[ -d /etc/mmdvmhost/dgid ]]; then
+# Only auto-enable per-DG-ID bridge instances if DGIdGateway is enabled
+if systemctl is-enabled --quiet dgidgateway.service 2>/dev/null && [[ -d /etc/mmdvmhost/dgid ]]; then
   for ini_path in /etc/mmdvmhost/dgid/ysf2*-dgid[0-9][0-9].ini; do
     [[ -f "${ini_path}" ]] || continue
     ini_base="$(basename "${ini_path}")"
@@ -306,7 +311,7 @@ fi
 write_state "completed" "restarting" "Updated to ${NEW_COMMIT} (${NEW_SUBJECT}). Restarting dashboard..." "${NEW_COMMIT}"
 
 systemctl restart multistarconsole-oled.service 2>/dev/null || true
-for gw in ysfparrot.service dgidgateway.service; do
+for gw in ysfgateway.service ysfparrot.service dgidgateway.service; do
   if systemctl is-active --quiet "${gw}" 2>/dev/null; then
     systemctl restart "${gw}" 2>/dev/null || true
   fi

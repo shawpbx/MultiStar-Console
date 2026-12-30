@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# MultiStarConsole Boot Network Reconciler & Wi-Fi AP Fallback Helper
+# MultiStarConsole Boot Network Reconciler, Direct eth0 Setup & Wi-Fi AP Fallback Helper
 # Runs once after NetworkManager-wait-online.service:
 #  1. Waits briefly for saved Ethernet (eth0) or Wi-Fi (wlan0) connections to settle.
 #  2. Delegates to /usr/local/sbin/multistarconsole-net (action: boot_reconcile):
+#     - Keeps a low-priority (-10) MultiStar-Eth-Setup profile on eth0 so plugging a laptop
+#       directly into eth0 works automatically whenever no router/internet is found.
 #     - If eth0 has internet and NAT eth0 -> Wi-Fi AP is enabled, starts NAT Hotspot.
 #     - If Wi-Fi has internet and NAT Wi-Fi -> eth0 is enabled, starts eth0 NAT sharing.
-#     - If NEITHER Ethernet nor Wi-Fi is connected (default fallback ON), turns on Wi-Fi AP mode.
+#     - If NO internet / NO connections are found, enables direct eth0 setup and Wi-Fi AP mode.
 set -euo pipefail
 
 HELPER_BIN="/usr/local/sbin/multistarconsole-net"

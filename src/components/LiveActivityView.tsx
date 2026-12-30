@@ -220,6 +220,50 @@ export function LiveActivityView({
     return { total, avgBer, rfCount, netCount };
   }, [entries]);
 
+  const networkMonitors = useMemo(() => {
+    const dmrEntries = entries.filter((e) => e.modeGroup === 'DMR');
+    const ysfEntries = entries.filter((e) => e.modeGroup === 'YSF');
+    const running = Boolean(status?.running);
+
+    const dmrModeOn = Boolean(config?.modes.dmr);
+    const dmrNetOn = Boolean(config?.modes.dmrNetwork);
+    const dmrMonitoring = running && dmrModeOn && dmrNetOn;
+    const dmrLink = connections?.modes.dmr;
+
+    const ysfModeOn = Boolean(config?.modes.ysf);
+    const ysfNetOn = Boolean(config?.modes.ysfNetwork);
+    const ysfGatewayRunning = dgidEnabled ? true : Boolean(connections?.modes.ysf?.serviceRunning ?? running);
+    const ysfMonitoring = running && ysfModeOn && ysfNetOn && ysfGatewayRunning;
+    const ysfLink = connections?.modes.ysf;
+
+    const activeNetworkNames: string[] = [];
+    if (dmrMonitoring) activeNetworkNames.push('DMR');
+    if (ysfMonitoring) activeNetworkNames.push('YSF');
+
+    return {
+      activeNetworkNames,
+      dmr: {
+        monitoring: dmrMonitoring,
+        modeOn: dmrModeOn,
+        netOn: dmrNetOn,
+        count: dmrEntries.length,
+        lastHeard: dmrEntries[0] || null,
+        master: config?.dmrNetwork.remoteAddress || 'BrandMeister',
+        linkedTarget: dmrLink?.connected && dmrLink.target ? `TG ${dmrLink.target} · TS${dmrLink.slot || 2}` : null,
+      },
+      ysf: {
+        monitoring: ysfMonitoring,
+        modeOn: ysfModeOn,
+        netOn: ysfNetOn,
+        gatewayRunning: ysfGatewayRunning,
+        routerLabel: dgidEnabled ? 'DGIdGateway' : 'YSFGateway (Direct)',
+        count: ysfEntries.length,
+        lastHeard: ysfEntries[0] || null,
+        linkedTarget: ysfLink?.connected && ysfLink.target ? ysfLink.target : null,
+      },
+    };
+  }, [entries, status, config, connections, dgidEnabled]);
+
   const linkedCount = useMemo(() => {
     if (!connections) return 0;
     return DIGITAL_MODE_SPECS.filter((spec) => connections.modes[spec.id]?.connected).length;
@@ -367,7 +411,11 @@ export function LiveActivityView({
               </span>
               <span className="text-xs text-slate-400 hidden sm:inline">
                 {isRunning
-                  ? 'Listening on configured digital voice slots'
+                  ? networkMonitors.activeNetworkNames.length > 0
+                    ? `Monitoring ${networkMonitors.activeNetworkNames.join(' & ')} ${
+                        networkMonitors.activeNetworkNames.length > 1 ? 'networks' : 'network'
+                      }`
+                    : 'Listening on configured digital voice slots'
                   : 'Start MMDVMHost from the sidebar to resume log monitoring'}
               </span>
             </div>
@@ -392,6 +440,111 @@ export function LiveActivityView({
                   : 'Reconnecting Stream'}
             </span>
           </div>
+        </div>
+
+        {/* Dual-Network Live Monitoring Strip (DMR + YSF) */}
+        <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[#1F2A3C] border-b border-[#1F2A3C] bg-[#0D131D]/60">
+          {/* DMR Network Monitor */}
+          <button
+            type="button"
+            onClick={() => setModeFilter((prev) => (prev === 'DMR' ? 'ALL' : 'DMR'))}
+            className={`px-5 py-3 text-left flex items-center justify-between gap-4 transition-colors ${
+              modeFilter === 'DMR' ? 'bg-cyan-500/10' : 'hover:bg-[#141D2C]/70'
+            }`}
+            title="Click to filter Last Heard log to DMR traffic"
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`h-2 w-2 rounded-full shrink-0 ${
+                    networkMonitors.dmr.monitoring
+                      ? 'bg-emerald-400'
+                      : networkMonitors.dmr.modeOn
+                        ? 'bg-amber-400'
+                        : 'bg-slate-600'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="font-mono text-xs font-semibold text-cyan-300">DMR Network</span>
+                <span className="text-[11px] font-medium text-slate-400">
+                  {!isRunning
+                    ? 'Stopped'
+                    : networkMonitors.dmr.monitoring
+                      ? 'Monitoring'
+                      : networkMonitors.dmr.modeOn
+                        ? 'RF Only'
+                        : 'Disabled'}
+                </span>
+              </div>
+              <div className="mt-1 font-mono text-[11px] text-slate-400 truncate">
+                {networkMonitors.dmr.linkedTarget
+                  ? `${networkMonitors.dmr.linkedTarget} · ${networkMonitors.dmr.master}`
+                  : networkMonitors.dmr.master}
+              </div>
+            </div>
+            <div className="text-right shrink-0">
+              <div className="font-mono text-xs font-semibold text-slate-200 tabular-nums">
+                {networkMonitors.dmr.count} heard
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] text-slate-500 truncate max-w-[140px]">
+                {networkMonitors.dmr.lastHeard
+                  ? `${networkMonitors.dmr.lastHeard.callsign} → ${networkMonitors.dmr.lastHeard.target}`
+                  : 'Standby'}
+              </div>
+            </div>
+          </button>
+
+          {/* YSF Network Monitor */}
+          <button
+            type="button"
+            onClick={() => setModeFilter((prev) => (prev === 'YSF' ? 'ALL' : 'YSF'))}
+            className={`px-5 py-3 text-left flex items-center justify-between gap-4 transition-colors ${
+              modeFilter === 'YSF' ? 'bg-amber-500/10' : 'hover:bg-[#141D2C]/70'
+            }`}
+            title="Click to filter Last Heard log to YSF traffic"
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`h-2 w-2 rounded-full shrink-0 ${
+                    networkMonitors.ysf.monitoring
+                      ? 'bg-emerald-400'
+                      : networkMonitors.ysf.modeOn
+                        ? 'bg-amber-400'
+                        : 'bg-slate-600'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="font-mono text-xs font-semibold text-amber-300">YSF Network</span>
+                <span className="text-[11px] font-medium text-slate-400">
+                  {!isRunning
+                    ? 'Stopped'
+                    : networkMonitors.ysf.monitoring
+                      ? 'Monitoring'
+                      : !networkMonitors.ysf.modeOn
+                        ? 'Disabled'
+                        : !networkMonitors.ysf.netOn
+                          ? 'RF Only'
+                          : 'Gateway Off'}
+                </span>
+              </div>
+              <div className="mt-1 font-mono text-[11px] text-slate-400 truncate">
+                {networkMonitors.ysf.linkedTarget
+                  ? `${networkMonitors.ysf.linkedTarget} · ${networkMonitors.ysf.routerLabel}`
+                  : `${networkMonitors.ysf.routerLabel} · DG-ID ${dgidEnabled ? 'ON' : 'OFF'}`}
+              </div>
+            </div>
+            <div className="text-right shrink-0">
+              <div className="font-mono text-xs font-semibold text-slate-200 tabular-nums">
+                {networkMonitors.ysf.count} heard
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] text-slate-500 truncate max-w-[140px]">
+                {networkMonitors.ysf.lastHeard
+                  ? `${networkMonitors.ysf.lastHeard.callsign} → ${networkMonitors.ysf.lastHeard.target}`
+                  : 'Standby'}
+              </div>
+            </div>
+          </button>
         </div>
 
         {/* 4-column unboxed KPI strip separated by hairlines */}

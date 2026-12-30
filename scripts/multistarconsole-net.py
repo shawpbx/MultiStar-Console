@@ -26,6 +26,7 @@ from typing import Any
 
 HOTSPOT_PROFILE_NAME = "MultiStar-Hotspot"
 ETH_NAT_PROFILE_NAME = "MultiStar-Eth-NAT"
+ETH_SETUP_PROFILE_NAME = "MultiStar-Eth-Setup"
 HOTSPOT_CONFIG_PATH = Path("/etc/mmdvmhost/hotspot.json")
 SYSCTL_NAT_PATH = Path("/etc/sysctl.d/99-multistarconsole-nat.conf")
 NAT_COMMENT = "multistar-nat"
@@ -137,6 +138,7 @@ def _load_hotspot_meta() -> dict[str, Any]:
         "channel": 6,
         "cidr": "10.42.0.1/24",
         "autoFallbackOnBoot": True,
+        "ethDirectSetupOnOffline": True,
         "hasPassword": False,
         "iface": "wlan0",
         "natWifiToEth": False,
@@ -162,6 +164,7 @@ def _save_hotspot_meta(meta: dict[str, Any]) -> None:
         "channel": int(meta.get("channel") or 6),
         "cidr": str(meta.get("cidr") or "10.42.0.1/24"),
         "autoFallbackOnBoot": bool(meta.get("autoFallbackOnBoot", True)),
+        "ethDirectSetupOnOffline": bool(meta.get("ethDirectSetupOnOffline", True)),
         "hasPassword": bool(meta.get("hasPassword", False)),
         "iface": str(meta.get("iface") or "wlan0"),
         "natWifiToEth": bool(meta.get("natWifiToEth", False)),
@@ -209,7 +212,7 @@ def _iface_has_internet(iface: str) -> bool:
     state, conn = _device_state(iface)
     if state != "connected":
         return False
-    if conn in {HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME}:
+    if conn in {HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME, ETH_SETUP_PROFILE_NAME}:
         return False
 
     # Verify the interface has an IPv4 address + gateway
@@ -379,6 +382,77 @@ def _teardown_eth_nat(eth_iface: str) -> None:
         _run_nmcli(["device", "connect", eth_iface], timeout=15)
 
 
+def _ensure_eth_setup_profile(eth_iface: str, cidr: str, autoconnect: bool = True, bring_up: bool = False) -> None:
+    """
+    Maintain a low-priority (-10) local DHCP/setup profile on eth0 so plugging a laptop
+    directly into eth0 works automatically whenever no router/DHCP/internet is present.
+    """
+    eth_iface = _validate_iface(eth_iface)
+    cidr = _validate_cidr(cidr)
+    ac_flag = "yes" if autoconnect else "no"
+    if not _profile_exists(ETH_SETUP_PROFILE_NAME):
+        add_cmd = [
+            "connection",
+            "add",
+            "type",
+            "ethernet",
+            "ifname",
+            eth_iface,
+            "con-name",
+            ETH_SETUP_PROFILE_NAME,
+            "connection.autoconnect",
+            ac_flag,
+            "connection.autoconnect-priority",
+            "-10",
+            "ipv4.method",
+            "shared",
+            "ipv4.addresses",
+            cidr,
+            "ipv6.method",
+            "disabled",
+        ]
+        proc = _run_nmcli(add_cmd, timeout=20)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "Failed to create direct eth0 setup profile.").strip())
+    else:
+        mod_cmd = [
+            "connection",
+            "modify",
+            ETH_SETUP_PROFILE_NAME,
+            "connection.interface-name",
+            eth_iface,
+            "connection.autoconnect",
+            ac_flag,
+            "connection.autoconnect-priority",
+            "-10",
+            "ipv4.method",
+            "shared",
+            "ipv4.addresses",
+            cidr,
+            "ipv6.method",
+            "disabled",
+        ]
+        proc = _run_nmcli(mod_cmd, timeout=20)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "Failed to update direct eth0 setup profile.").strip())
+
+    if bring_up:
+        if _is_profile_active(ETH_NAT_PROFILE_NAME):
+            _run_nmcli(["connection", "down", ETH_NAT_PROFILE_NAME], timeout=12)
+        up_proc = _run_nmcli(["connection", "up", ETH_SETUP_PROFILE_NAME], timeout=25)
+        if up_proc.returncode != 0:
+            raise RuntimeError((up_proc.stderr or up_proc.stdout or "Failed to activate direct eth0 setup mode.").strip())
+        # Direct eth0 setup mode is local-only (no WAN NAT forwarding)
+        _clear_nat_iptables()
+        _set_ip_forwarding(False)
+
+
+def _teardown_eth_setup(eth_iface: str) -> None:
+    if _is_profile_active(ETH_SETUP_PROFILE_NAME):
+        _run_nmcli(["connection", "down", ETH_SETUP_PROFILE_NAME], timeout=15)
+        _run_nmcli(["device", "connect", eth_iface], timeout=15)
+
+
 def _ensure_hotspot_ap_up(meta: dict[str, Any], allow_open_fallback: bool = False) -> None:
     if _profile_exists(HOTSPOT_PROFILE_NAME):
         if not _is_profile_active(HOTSPOT_PROFILE_NAME):
@@ -495,8 +569,8 @@ def _action_wifi_activate(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _action_wifi_forget(payload: dict[str, Any]) -> dict[str, Any]:
     name = _validate_profile(payload.get("name"))
-    if name in {HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME}:
-        raise ValueError("Cannot delete a managed Hotspot or NAT profile here.")
+    if name in {HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME, ETH_SETUP_PROFILE_NAME}:
+        raise ValueError("Cannot delete a managed Hotspot or Ethernet setup/NAT profile here.")
     # Verify this profile is actually a wifi connection (never delete ethernet)
     type_proc = _run_nmcli(["-g", "connection.type", "connection", "show", name], timeout=8)
     conn_type = (type_proc.stdout or "").strip().lower()
@@ -517,7 +591,7 @@ def _action_interface_ipv4(payload: dict[str, Any]) -> dict[str, Any]:
     # Find active or associated NetworkManager connection for this interface
     dev_proc = _run_nmcli(["-g", "GENERAL.CONNECTION", "device", "show", iface], timeout=8)
     con_name = (dev_proc.stdout or "").strip()
-    if not con_name or con_name in {"--", HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME}:
+    if not con_name or con_name in {"--", HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME, ETH_SETUP_PROFILE_NAME}:
         # Look for any existing client profile bound to this interface
         con_name = ""
         list_proc = _run_nmcli(["-t", "-f", "NAME,DEVICE", "connection", "show"], timeout=8)
@@ -526,7 +600,7 @@ def _action_interface_ipv4(payload: dict[str, Any]) -> dict[str, Any]:
             if (
                 len(parts) == 2
                 and parts[1].strip() == iface
-                and parts[0].strip() not in {HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME}
+                and parts[0].strip() not in {HOTSPOT_PROFILE_NAME, ETH_NAT_PROFILE_NAME, ETH_SETUP_PROFILE_NAME}
             ):
                 con_name = parts[0].strip()
                 break
@@ -777,6 +851,14 @@ def _reconcile_nat_and_fallback(
     wifi_to_eth = bool(meta.get("natWifiToEth", False))
     eth_to_wifi = bool(meta.get("natEthToWifi", False))
     auto_fallback = bool(meta.get("autoFallbackOnBoot", True))
+    eth_direct_setup = bool(meta.get("ethDirectSetupOnOffline", True))
+
+    # Always keep the low-priority (-10) MultiStar-Eth-Setup profile synced so plugging a laptop
+    # directly into eth0 works automatically whenever no router/DHCP/internet is present.
+    try:
+        _ensure_eth_setup_profile(eth_iface, eth_share_cidr, autoconnect=eth_direct_setup, bring_up=False)
+    except Exception:
+        pass
 
     eth_internet = _iface_has_internet(eth_iface)
     wifi_internet = _iface_has_internet(wifi_iface)
@@ -795,6 +877,8 @@ def _reconcile_nat_and_fallback(
     if target_dir == "wifi_to_eth":
         if _is_profile_active(HOTSPOT_PROFILE_NAME):
             _run_nmcli(["connection", "down", HOTSPOT_PROFILE_NAME], timeout=12)
+        if _is_profile_active(ETH_SETUP_PROFILE_NAME):
+            _run_nmcli(["connection", "down", ETH_SETUP_PROFILE_NAME], timeout=12)
         _ensure_eth_nat_profile_up(eth_iface, eth_share_cidr)
         _apply_nat_iptables(eth_iface, wifi_iface)
         return {
@@ -818,20 +902,42 @@ def _reconcile_nat_and_fallback(
     _clear_nat_iptables()
     _set_ip_forwarding(False)
 
-    # Check if there are NO active client connections at all -> default to Wi-Fi AP mode
+    # Check if there is NO internet at all
     eth_state, eth_conn = _device_state(eth_iface)
     wifi_state, wifi_conn = _device_state(wifi_iface)
-    has_eth_client = eth_state == "connected" and eth_conn not in {"", ETH_NAT_PROFILE_NAME}
+    has_eth_client = eth_state == "connected" and eth_conn not in {"", ETH_NAT_PROFILE_NAME, ETH_SETUP_PROFILE_NAME}
     has_wifi_client = wifi_state == "connected" and wifi_conn not in {"", HOTSPOT_PROFILE_NAME}
+
+    eth_setup_started = False
+    if not eth_internet and not wifi_internet and eth_direct_setup and not has_eth_client:
+        # No router/internet on eth0 -> bring up direct eth0 setup DHCP server if cable/carrier is present
+        if eth_state in {"disconnected", "connecting", "connected"} and not _is_profile_active(ETH_SETUP_PROFILE_NAME):
+            try:
+                _ensure_eth_setup_profile(eth_iface, eth_share_cidr, autoconnect=True, bring_up=True)
+                eth_setup_started = True
+            except Exception:
+                pass
 
     if not has_eth_client and not has_wifi_client and auto_fallback:
         _ensure_hotspot_ap_up(meta, allow_open_fallback=True)
         _set_ip_forwarding(False)
+        setup_ip = eth_share_cidr.split("/")[0]
+        extra = f" and direct eth0 setup ({setup_ip})" if eth_setup_started else ""
         return {
             "ok": True,
             "activeDirection": "none",
             "fallbackApStarted": True,
-            "message": f"No Ethernet or Wi-Fi connection detected; started fallback Wi-Fi AP '{meta['ssid']}'.",
+            "ethSetupStarted": eth_setup_started,
+            "message": f"No internet connection detected; started fallback Wi-Fi AP '{meta['ssid']}'{extra}.",
+        }
+
+    if eth_setup_started:
+        setup_ip = eth_share_cidr.split("/")[0]
+        return {
+            "ok": True,
+            "activeDirection": "none",
+            "ethSetupStarted": True,
+            "message": f"No internet detected; enabled direct eth0 setup mode (http://{setup_ip}:8000) for Wi-Fi client configuration.",
         }
 
     if wifi_to_eth and not wifi_internet and not eth_to_wifi:
@@ -889,6 +995,11 @@ def _action_nat_config(payload: dict[str, Any]) -> dict[str, Any]:
         if "autoFallbackOnBoot" in payload and payload["autoFallbackOnBoot"] is not None
         else bool(meta.get("autoFallbackOnBoot", True))
     )
+    eth_direct_setup = (
+        bool(payload["ethDirectSetupOnOffline"])
+        if "ethDirectSetupOnOffline" in payload and payload["ethDirectSetupOnOffline"] is not None
+        else bool(meta.get("ethDirectSetupOnOffline", True))
+    )
 
     meta.update(
         {
@@ -896,6 +1007,7 @@ def _action_nat_config(payload: dict[str, Any]) -> dict[str, Any]:
             "natEthToWifi": eth_to_wifi,
             "ethShareCidr": eth_share_cidr,
             "autoFallbackOnBoot": auto_fallback,
+            "ethDirectSetupOnOffline": eth_direct_setup,
         }
     )
     _save_hotspot_meta(meta)
@@ -907,6 +1019,67 @@ def _action_nat_config(payload: dict[str, Any]) -> dict[str, Any]:
         preferred = "eth_to_wifi"
 
     return _reconcile_nat_and_fallback(meta, preferred_direction=preferred, allow_open_fallback=True)
+
+
+def _action_eth_setup(payload: dict[str, Any]) -> dict[str, Any]:
+    meta = _load_hotspot_meta()
+    sub = str(payload.get("mode") or "start").strip().lower()
+    if sub not in {"start", "stop", "config"}:
+        raise ValueError("eth_setup mode must be 'start', 'stop', or 'config'.")
+
+    eth_iface = _validate_iface(payload.get("iface") or _detect_eth_iface())
+    cidr = _validate_cidr(payload.get("cidr") or meta.get("ethShareCidr") or "10.42.1.1/24")
+    hs_net = ipaddress.IPv4Interface(meta.get("cidr") or "10.42.0.1/24").network
+    if hs_net.overlaps(ipaddress.IPv4Interface(cidr).network):
+        raise ValueError(f"Direct eth0 setup subnet ({cidr}) overlaps with Wi-Fi Hotspot subnet ({meta.get('cidr')}).")
+
+    enabled = (
+        bool(payload["enabled"])
+        if "enabled" in payload and payload["enabled"] is not None
+        else bool(meta.get("ethDirectSetupOnOffline", True))
+    )
+    meta.update({"ethShareCidr": cidr, "ethDirectSetupOnOffline": enabled})
+    _save_hotspot_meta(meta)
+
+    if sub == "stop":
+        _teardown_eth_setup(eth_iface)
+        _ensure_eth_setup_profile(eth_iface, cidr, autoconnect=enabled, bring_up=False)
+        return {"ok": True, "message": f"Stopped direct eth0 setup mode; restored {eth_iface} to standard client profile."}
+
+    if sub == "config":
+        _ensure_eth_setup_profile(eth_iface, cidr, autoconnect=enabled, bring_up=_is_profile_active(ETH_SETUP_PROFILE_NAME))
+        return {
+            "ok": True,
+            "message": (
+                f"Direct eth0 offline setup enabled ({cidr}). Plug a laptop into {eth_iface} when offline to configure Wi-Fi."
+                if enabled
+                else "Direct eth0 offline setup fallback disabled."
+            ),
+        }
+
+    # sub == "start"
+    _ensure_eth_setup_profile(eth_iface, cidr, autoconnect=True, bring_up=True)
+    ip_addr = cidr.split("/")[0]
+    return {
+        "ok": True,
+        "message": f"Direct eth0 setup mode active on {eth_iface} (http://{ip_addr}:8000). Connect via eth0 to configure Wi-Fi client.",
+    }
+
+
+def _action_wifi_client_mode(payload: dict[str, Any]) -> dict[str, Any]:
+    """Switch wlan0 out of Hotspot AP mode into Wi-Fi Client mode so it can scan and join a Wi-Fi network."""
+    meta = _load_hotspot_meta()
+    iface = _validate_iface(payload.get("iface") or meta.get("iface") or _detect_wifi_iface())
+    if _is_profile_active(HOTSPOT_PROFILE_NAME):
+        proc = _run_nmcli(["connection", "down", HOTSPOT_PROFILE_NAME], timeout=20)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "Failed to exit Wi-Fi AP mode.").strip())
+    _run_nmcli(["radio", "wifi", "on"], timeout=10)
+    _run_nmcli(["device", "wifi", "rescan", "ifname", iface], timeout=15)
+    return {
+        "ok": True,
+        "message": f"Switched {iface} to Wi-Fi Client mode and refreshed nearby networks.",
+    }
 
 
 def _action_boot_reconcile(_payload: dict[str, Any]) -> dict[str, Any]:
@@ -928,11 +1101,13 @@ def main() -> int:
             "wifi_connect": _action_wifi_connect,
             "wifi_activate": _action_wifi_activate,
             "wifi_forget": _action_wifi_forget,
+            "wifi_client_mode": _action_wifi_client_mode,
             "interface_ipv4": _action_interface_ipv4,
             "hotspot_config": _action_hotspot_config,
             "hotspot_start": _action_hotspot_start,
             "hotspot_stop": _action_hotspot_stop,
             "nat_config": _action_nat_config,
+            "eth_setup": _action_eth_setup,
             "boot_reconcile": _action_boot_reconcile,
         }
         handler = dispatch.get(action)

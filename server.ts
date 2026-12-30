@@ -226,7 +226,7 @@ const END_PATTERNS: Array<{ group: HeardEntry['modeGroup']; re: RegExp }> = [
   },
   {
     group: 'YSF',
-    re: /^(YSF),\s+received\s+(RF|network)\s+(?:end of transmission|data lost)(?:\s+from\s+(.+?)\s+to\s+(.+?))?\s*,\s*([\d.]+)\s+seconds(?:,\s*([\d.]+)%\s+packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i,
+    re: /^(YSF),\s+received\s+(RF|network)\s+(?:end of transmission|data lost|watchdog has expired)(?:\s+from\s+(.+?)\s+to\s+([^,]+))?(?:\s*,\s*([\d.]+)\s+seconds)?(?:,\s*([\d.]+)%\s+packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i,
   },
   {
     group: 'D-Star',
@@ -249,7 +249,7 @@ const START_PATTERNS: Array<{ group: HeardEntry['modeGroup']; re: RegExp }> = [
   },
   {
     group: 'YSF',
-    re: /^(YSF),\s+received\s+(RF|network)\s+(?:data|header)\s+from\s+(.+?)\s+to\s+(.+?)(?:\s+at\s+.+)?$/i,
+    re: /^(YSF),\s+received\s+(RF|network)\s+(?:data|header|voice header)\s+from\s+(.+?)\s+to\s+(.+?)(?:\s+at\s+.+)?$/i,
   },
   {
     group: 'D-Star',
@@ -439,13 +439,13 @@ function readConfigFromDisk() {
     description: s['Info']?.['Description'] || '',
     dmrColorCode: getInt('DMR', 'ColorCode', 1),
     modes: {
-      dmr: getBool('DMR', 'Enable', false),
-      ysf: getBool('System Fusion', 'Enable', false),
+      dmr: getBool('DMR', 'Enable', true),
+      ysf: getBool('System Fusion', 'Enable', true),
       dstar: getBool('D-Star', 'Enable', false),
       nxdn: getBool('NXDN', 'Enable', false),
       p25: getBool('P25', 'Enable', false),
-      dmrNetwork: getBool('DMR Network', 'Enable', false),
-      ysfNetwork: getBool('System Fusion Network', 'Enable', false),
+      dmrNetwork: getBool('DMR Network', 'Enable', true),
+      ysfNetwork: getBool('System Fusion Network', 'Enable', true),
       dstarNetwork: getBool('D-Star Network', 'Enable', false),
       nxdnNetwork: getBool('NXDN Network', 'Enable', false),
       p25Network: getBool('P25 Network', 'Enable', false),
@@ -739,6 +739,18 @@ const mockBridgeRunning: Record<CrossModeBridgeId, boolean> = {
   ysf2p25: false,
   ysf2nxdn: false,
   dmr2nxdn: false,
+};
+
+const mockYsfServices: Record<string, boolean> = {
+  ysfgateway: true,
+  ysfparrot: true,
+  dgidgateway: false,
+};
+
+const mockExtraServices: Record<string, boolean> = {
+  'p25gateway.service': false,
+  'nxdngateway.service': false,
+  'multistarconsole-oled.service': true,
 };
 
 async function querySystemdUnit(unit: string): Promise<{ running: boolean; state: string; rawStatus: string }> {
@@ -1125,7 +1137,14 @@ function updateDmrOptionsLink(existingOptions: string, tg: number | null, slot: 
 }
 
 async function isUnitRunningSafe(unit: string): Promise<boolean> {
-  if (MOCK_MODE) return mockRunning;
+  if (MOCK_MODE) {
+    if (unit === MMDVM_SERVICE) return mockRunning;
+    if (unit === 'ysfgateway.service') return Boolean(mockYsfServices.ysfgateway);
+    if (unit === 'ysfparrot.service') return Boolean(mockYsfServices.ysfparrot);
+    if (unit === 'dgidgateway.service') return Boolean(mockYsfServices.dgidgateway);
+    if (unit in mockExtraServices) return Boolean(mockExtraServices[unit]);
+    return mockRunning;
+  }
   try {
     const result = await querySystemdUnit(unit);
     return result.running;
@@ -3276,11 +3295,6 @@ async function startServer() {
     ysfparrot: 'ysfparrot.service',
     dgidgateway: 'dgidgateway.service',
   };
-  const mockYsfServices: Record<string, boolean> = {
-    ysfgateway: false,
-    ysfparrot: true,
-    dgidgateway: true,
-  };
   const mockDgidInstances: Record<string, boolean> = {};
 
   const ensureDgidIniPath = (): string => {
@@ -4171,10 +4185,10 @@ async function startServer() {
       defaultBoot: true,
     },
     {
-      unit: 'dgidgateway.service',
-      name: 'DGIdGateway',
+      unit: 'ysfgateway.service',
+      name: 'YSFGateway',
       category: 'gateway',
-      description: 'Yaesu System Fusion DG-ID multi-route gateway',
+      description: 'Yaesu System Fusion reflector gateway (default YSF router)',
       defaultBoot: true,
     },
     {
@@ -4185,10 +4199,10 @@ async function startServer() {
       defaultBoot: true,
     },
     {
-      unit: 'ysfgateway.service',
-      name: 'YSFGateway',
+      unit: 'dgidgateway.service',
+      name: 'DGIdGateway',
       category: 'gateway',
-      description: 'Legacy YSF reflector gateway (disabled on boot)',
+      description: 'Yaesu System Fusion DG-ID multi-route gateway (disabled by default)',
       defaultBoot: false,
     },
     {
@@ -4248,12 +4262,6 @@ async function startServer() {
       defaultBoot: false,
     },
   ];
-
-  const mockExtraServices: Record<string, boolean> = {
-    'p25gateway.service': false,
-    'nxdngateway.service': false,
-    'multistarconsole-oled.service': true,
-  };
 
   const getMockUnitRunning = (unit: string): boolean => {
     if (unit === MMDVM_SERVICE) return mockRunning;
@@ -4622,6 +4630,35 @@ async function startServer() {
       res.json({ ok: true, message: result.message, network: await networkManager.getStatus() });
     } catch (err) {
       res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to update NAT settings.' });
+    }
+  });
+
+  app.post('/api/network/eth-setup', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await networkManager.ethSetupAction({
+        mode: body.mode ? String(body.mode) : 'start',
+        enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
+        cidr: body.cidr ? String(body.cidr) : undefined,
+      });
+      res.json({ ok: true, message: result.message, network: await networkManager.getStatus() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to update direct eth0 setup mode.' });
+    }
+  });
+
+  app.post('/api/network/wifi/client-mode', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await networkManager.enterWifiClientMode(body.iface ? String(body.iface) : undefined);
+      res.json({
+        ok: true,
+        message: result.message,
+        networks: result.networks,
+        network: await networkManager.getStatus(),
+      });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to switch Wi-Fi to client mode.' });
     }
   });
 

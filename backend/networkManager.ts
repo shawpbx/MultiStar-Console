@@ -8,6 +8,7 @@ const execFileAsync = promisify(execFile);
 
 const HOTSPOT_PROFILE_NAME = 'MultiStar-Hotspot';
 const ETH_NAT_PROFILE_NAME = 'MultiStar-Eth-NAT';
+const ETH_SETUP_PROFILE_NAME = 'MultiStar-Eth-Setup';
 const NET_HELPER_BIN = '/usr/local/sbin/multistarconsole-net';
 const IFACE_RE = /^[a-zA-Z0-9._-]{1,20}$/;
 const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
@@ -70,6 +71,14 @@ export interface NatStatus {
   wifiInternet: boolean;
 }
 
+export interface EthDirectSetupStatus {
+  enabledOnOffline: boolean;
+  active: boolean;
+  iface: string;
+  cidr: string;
+  ipAddress: string;
+}
+
 export interface NetworkStatusPayload {
   hostname: string;
   nmcliAvailable: boolean;
@@ -79,6 +88,7 @@ export interface NetworkStatusPayload {
   savedWifiProfiles: SavedWifiProfile[];
   hotspot: HotspotStatus;
   nat: NatStatus;
+  ethSetup: EthDirectSetupStatus;
 }
 
 function ipToUint32(ip: string): number {
@@ -190,6 +200,14 @@ export class ExpressNetworkManager {
     ipForwarding: false,
   };
 
+  private mockEthSetup: EthDirectSetupStatus = {
+    enabledOnOffline: true,
+    active: false,
+    iface: 'eth0',
+    cidr: '10.42.1.1/24',
+    ipAddress: '10.42.1.1',
+  };
+
   constructor(configDir: string, mockMode: boolean) {
     this.configDir = configDir;
     this.mockMode = mockMode;
@@ -259,6 +277,11 @@ export class ExpressNetworkManager {
           ethInternet,
           wifiInternet,
         },
+        ethSetup: {
+          ...this.mockEthSetup,
+          cidr: this.mockNat.ethShareCidr,
+          ipAddress: this.mockNat.ethShareCidr.split('/')[0],
+        },
       };
     }
 
@@ -281,6 +304,10 @@ export class ExpressNetworkManager {
           ethInternet: false,
           wifiInternet: false,
         },
+        ethSetup: {
+          ...this.mockEthSetup,
+          active: false,
+        },
       };
     }
 
@@ -293,6 +320,7 @@ export class ExpressNetworkManager {
         meta = {};
       }
     }
+    const ethShareCidr = String(meta.ethShareCidr || '10.42.1.1/24');
     return {
       hostname: os.hostname(),
       nmcliAvailable: true,
@@ -308,11 +336,18 @@ export class ExpressNetworkManager {
       nat: {
         wifiToEthEnabled: Boolean(meta.natWifiToEth ?? false),
         ethToWifiEnabled: Boolean(meta.natEthToWifi ?? false),
-        ethShareCidr: String(meta.ethShareCidr || '10.42.1.1/24'),
+        ethShareCidr,
         activeDirection: 'none',
         ipForwarding: false,
         ethInternet: false,
         wifiInternet: false,
+      },
+      ethSetup: {
+        enabledOnOffline: Boolean(meta.ethDirectSetupOnOffline ?? true),
+        active: false,
+        iface: 'eth0',
+        cidr: ethShareCidr,
+        ipAddress: ethShareCidr.split('/')[0],
       },
     };
   }
@@ -701,7 +736,124 @@ export class ExpressNetworkManager {
       ethToWifiEnabled: payload.ethToWifiEnabled,
       ethShareCidr,
       autoFallbackOnBoot: payload.autoFallbackOnBoot,
+      ethDirectSetupOnOffline: (payload as { ethDirectSetupOnOffline?: boolean }).ethDirectSetupOnOffline,
     });
     return { ok: true, message: res.message || 'NAT settings updated.' };
+  }
+
+  async ethSetupAction(payload: {
+    mode?: string;
+    enabled?: boolean;
+    cidr?: string;
+  }): Promise<{ ok: boolean; message: string }> {
+    const mode = String(payload.mode || 'start').trim().toLowerCase();
+    if (mode !== 'start' && mode !== 'stop' && mode !== 'config') {
+      throw new Error("eth-setup mode must be 'start', 'stop', or 'config'.");
+    }
+    const cidr = payload.cidr ? validateCidr(String(payload.cidr)) : this.mockNat.ethShareCidr;
+    if (cidrsOverlap(this.mockHotspot.cidr, cidr)) {
+      throw new Error(
+        `Direct eth0 setup subnet (${cidr}) overlaps with Wi-Fi Hotspot subnet (${this.mockHotspot.cidr}).`,
+      );
+    }
+
+    if (this.mockMode) {
+      if (payload.enabled !== undefined) {
+        this.mockEthSetup.enabledOnOffline = Boolean(payload.enabled);
+      }
+      this.mockNat.ethShareCidr = cidr;
+      this.mockEthSetup.cidr = cidr;
+      this.mockEthSetup.ipAddress = cidr.split('/')[0];
+      const eth = this.mockInterfaces.eth0;
+
+      if (mode === 'stop') {
+        this.mockEthSetup.active = false;
+        if (eth.connectionName === ETH_SETUP_PROFILE_NAME) {
+          this.mockInterfaces.eth0 = {
+            ...eth,
+            connectionName: 'Wired connection 1',
+            method: 'dhcp',
+            ipv4: '192.168.1.48',
+            cidr: '192.168.1.48/24',
+            gateway: '192.168.1.1',
+          };
+        }
+        return { ok: true, message: 'Stopped direct eth0 setup mode; restored eth0 to DHCP (Mock Mode).' };
+      }
+
+      if (mode === 'start') {
+        this.mockEthSetup.active = true;
+        this.mockEthSetup.enabledOnOffline = true;
+        this.mockNat.activeDirection = 'none';
+        this.mockNat.ipForwarding = false;
+        this.mockInterfaces.eth0 = {
+          ...eth,
+          state: 'connected',
+          connected: true,
+          connectionName: ETH_SETUP_PROFILE_NAME,
+          method: 'shared',
+          ipv4: cidr.split('/')[0],
+          cidr,
+          gateway: null,
+        };
+        return {
+          ok: true,
+          message: `Direct eth0 setup mode active (http://${cidr.split('/')[0]}:8000). Plug in via eth0 to configure Wi-Fi client (Mock Mode).`,
+        };
+      }
+
+      return {
+        ok: true,
+        message: this.mockEthSetup.enabledOnOffline
+          ? `Direct eth0 offline setup enabled (${cidr}) [Mock Mode].`
+          : 'Direct eth0 offline setup fallback disabled (Mock Mode).',
+      };
+    }
+
+    const res = await this.invokeHelper({
+      action: 'eth_setup',
+      mode,
+      enabled: payload.enabled,
+      cidr,
+    });
+    return { ok: true, message: res.message || 'Updated direct eth0 setup mode.' };
+  }
+
+  async enterWifiClientMode(iface?: string): Promise<{ ok: boolean; message: string; networks: WifiScanNetwork[] }> {
+    if (this.mockMode) {
+      this.mockHotspot.active = false;
+      this.mockHotspot.clientCount = 0;
+      if (this.mockNat.activeDirection === 'eth_to_wifi') {
+        this.mockNat.activeDirection = 'none';
+        this.mockNat.ipForwarding = false;
+      }
+      if (this.mockInterfaces.wlan0.mode === 'ap') {
+        this.mockInterfaces.wlan0 = {
+          ...this.mockInterfaces.wlan0,
+          state: 'disconnected',
+          connected: false,
+          connectionName: null,
+          method: 'dhcp',
+          ipv4: null,
+          cidr: null,
+          gateway: null,
+          ssid: null,
+          signal: null,
+          mode: 'client',
+        };
+      }
+      return {
+        ok: true,
+        message: 'Switched wlan0 to Wi-Fi Client mode and scanned nearby networks (Mock Mode).',
+        networks: await this.scanWifi(),
+      };
+    }
+
+    const res = await this.invokeHelper({ action: 'wifi_client_mode', iface: iface || '' });
+    return {
+      ok: true,
+      message: res.message || 'Switched Wi-Fi to client mode.',
+      networks: await this.scanWifi(),
+    };
   }
 }

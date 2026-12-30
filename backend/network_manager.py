@@ -22,6 +22,7 @@ from typing import Any
 NET_HELPER_BIN = Path("/usr/local/sbin/multistarconsole-net")
 HOTSPOT_PROFILE_NAME = "MultiStar-Hotspot"
 ETH_NAT_PROFILE_NAME = "MultiStar-Eth-NAT"
+ETH_SETUP_PROFILE_NAME = "MultiStar-Eth-Setup"
 IFACE_RE = re.compile(r"^[a-zA-Z0-9._-]{1,20}$")
 
 
@@ -122,6 +123,13 @@ class NetworkManagerService:
             "activeDirection": "none",
             "ipForwarding": False,
         }
+        self._mock_eth_setup: dict[str, Any] = {
+            "enabledOnOffline": True,
+            "active": False,
+            "iface": "eth0",
+            "cidr": "10.42.1.1/24",
+            "ipAddress": "10.42.1.1",
+        }
 
     def _load_hotspot_meta(self) -> dict[str, Any]:
         meta: dict[str, Any] = {
@@ -130,6 +138,7 @@ class NetworkManagerService:
             "channel": 6,
             "cidr": "10.42.0.1/24",
             "autoFallbackOnBoot": True,
+            "ethDirectSetupOnOffline": True,
             "hasPassword": False,
             "iface": "wlan0",
             "natWifiToEth": False,
@@ -254,11 +263,17 @@ class NetworkManagerService:
                     "ethInternet": eth_internet,
                     "wifiInternet": wifi_internet,
                 },
+                "ethSetup": {
+                    **self._mock_eth_setup,
+                    "cidr": self._mock_nat["ethShareCidr"],
+                    "ipAddress": self._mock_nat["ethShareCidr"].split("/")[0],
+                },
             }
 
         nmcli = _nmcli_bin()
         if not nmcli:
             meta = self._load_hotspot_meta()
+            eth_cidr = str(meta.get("ethShareCidr") or "10.42.1.1/24")
             return {
                 "hostname": socket.gethostname(),
                 "nmcliAvailable": False,
@@ -276,11 +291,18 @@ class NetworkManagerService:
                 "nat": {
                     "wifiToEthEnabled": bool(meta.get("natWifiToEth", False)),
                     "ethToWifiEnabled": bool(meta.get("natEthToWifi", False)),
-                    "ethShareCidr": str(meta.get("ethShareCidr") or "10.42.1.1/24"),
+                    "ethShareCidr": eth_cidr,
                     "activeDirection": "none",
                     "ipForwarding": self._read_ip_forwarding(),
                     "ethInternet": False,
                     "wifiInternet": False,
+                },
+                "ethSetup": {
+                    "enabledOnOffline": bool(meta.get("ethDirectSetupOnOffline", True)),
+                    "active": False,
+                    "iface": "eth0",
+                    "cidr": eth_cidr,
+                    "ipAddress": eth_cidr.split("/")[0],
                 },
             }
 
@@ -477,12 +499,16 @@ class NetworkManagerService:
         ip_forward = self._read_ip_forwarding()
         eth_item = next((i for i in interfaces if i["type"] == "ethernet"), None)
         wifi_item = next((i for i in interfaces if i["type"] == "wifi"), None)
-        eth_shared = ETH_NAT_PROFILE_NAME in active_conns or bool(eth_item and eth_item["method"] == "shared")
+        eth_setup_active = ETH_SETUP_PROFILE_NAME in active_conns
+        eth_shared = ETH_NAT_PROFILE_NAME in active_conns or (
+            bool(eth_item and eth_item["method"] == "shared") and not eth_setup_active
+        )
 
         eth_internet = bool(
             eth_item
             and eth_item["connected"]
             and not eth_shared
+            and not eth_setup_active
             and self._probe_source_ip_internet(eth_item["ipv4"], eth_item["gateway"])
         )
         wifi_internet = bool(
@@ -499,14 +525,22 @@ class NetworkManagerService:
         elif ip_forward and hotspot_active and eth_internet:
             active_nat = "eth_to_wifi"
 
+        eth_cidr = str(meta.get("ethShareCidr") or "10.42.1.1/24")
         nat = {
             "wifiToEthEnabled": bool(meta.get("natWifiToEth", False)),
             "ethToWifiEnabled": bool(meta.get("natEthToWifi", False)),
-            "ethShareCidr": str(meta.get("ethShareCidr") or "10.42.1.1/24"),
+            "ethShareCidr": eth_cidr,
             "activeDirection": active_nat,
             "ipForwarding": ip_forward,
             "ethInternet": eth_internet,
             "wifiInternet": wifi_internet,
+        }
+        eth_setup = {
+            "enabledOnOffline": bool(meta.get("ethDirectSetupOnOffline", True)),
+            "active": eth_setup_active,
+            "iface": eth_item["name"] if eth_item else "eth0",
+            "cidr": eth_cidr,
+            "ipAddress": eth_cidr.split("/")[0],
         }
 
         return {
@@ -518,6 +552,7 @@ class NetworkManagerService:
             "savedWifiProfiles": saved_profiles,
             "hotspot": hotspot,
             "nat": nat,
+            "ethSetup": eth_setup,
         }
 
     def scan_wifi(self) -> list[dict[str, Any]]:
@@ -954,5 +989,135 @@ class NetworkManagerService:
                 "ethToWifiEnabled": payload.get("ethToWifiEnabled"),
                 "ethShareCidr": eth_cidr,
                 "autoFallbackOnBoot": payload.get("autoFallbackOnBoot"),
+                "ethDirectSetupOnOffline": payload.get("ethDirectSetupOnOffline"),
             }
         )
+
+    def eth_setup_action(self, mode: str, payload: dict[str, Any]) -> dict[str, Any]:
+        sub = str(mode or "start").strip().lower()
+        if sub not in {"start", "stop", "config"}:
+            raise ValueError("eth-setup mode must be 'start', 'stop', or 'config'.")
+
+        cidr_raw = str(payload.get("cidr") or "").strip()
+        if cidr_raw:
+            try:
+                parsed = ipaddress.IPv4Interface(cidr_raw)
+                if parsed.network.prefixlen < 8 or parsed.network.prefixlen > 30:
+                    raise ValueError("Direct eth0 setup prefix length must be between /8 and /30.")
+                if parsed.ip == parsed.network.network_address or parsed.ip == parsed.network.broadcast_address:
+                    raise ValueError("Direct eth0 setup host address cannot be network or broadcast.")
+                cidr = str(parsed)
+            except ValueError as exc:
+                raise ValueError(f"Invalid direct eth0 CIDR '{cidr_raw}' (expected e.g. 10.42.1.1/24).") from exc
+        else:
+            cidr = str(
+                self._mock_nat["ethShareCidr"]
+                if self.mock_mode
+                else self._load_hotspot_meta().get("ethShareCidr", "10.42.1.1/24")
+            )
+
+        hs_cidr = str(
+            self._mock_hotspot["cidr"]
+            if self.mock_mode
+            else self._load_hotspot_meta().get("cidr", "10.42.0.1/24")
+        )
+        if ipaddress.IPv4Interface(hs_cidr).network.overlaps(ipaddress.IPv4Interface(cidr).network):
+            raise ValueError(f"Direct eth0 setup subnet ({cidr}) overlaps with Wi-Fi Hotspot subnet ({hs_cidr}).")
+
+        if self.mock_mode:
+            if "enabled" in payload and payload["enabled"] is not None:
+                self._mock_eth_setup["enabledOnOffline"] = bool(payload["enabled"])
+            self._mock_nat["ethShareCidr"] = cidr
+            self._mock_eth_setup["cidr"] = cidr
+            self._mock_eth_setup["ipAddress"] = cidr.split("/")[0]
+            eth = self._mock_interfaces["eth0"]
+
+            if sub == "stop":
+                self._mock_eth_setup["active"] = False
+                if eth.get("connectionName") == ETH_SETUP_PROFILE_NAME:
+                    eth.update(
+                        {
+                            "connectionName": "Wired connection 1",
+                            "method": "dhcp",
+                            "ipv4": "192.168.1.48",
+                            "cidr": "192.168.1.48/24",
+                            "gateway": "192.168.1.1",
+                        }
+                    )
+                return {"ok": True, "message": "Stopped direct eth0 setup mode; restored eth0 to DHCP (Mock Mode)."}
+
+            if sub == "start":
+                self._mock_eth_setup["active"] = True
+                self._mock_eth_setup["enabledOnOffline"] = True
+                self._mock_nat["activeDirection"] = "none"
+                self._mock_nat["ipForwarding"] = False
+                eth.update(
+                    {
+                        "state": "connected",
+                        "connected": True,
+                        "connectionName": ETH_SETUP_PROFILE_NAME,
+                        "method": "shared",
+                        "ipv4": cidr.split("/")[0],
+                        "cidr": cidr,
+                        "gateway": None,
+                    }
+                )
+                return {
+                    "ok": True,
+                    "message": f"Direct eth0 setup mode active (http://{cidr.split('/')[0]}:8000). Plug in via eth0 to configure Wi-Fi client (Mock Mode).",
+                }
+
+            return {
+                "ok": True,
+                "message": (
+                    f"Direct eth0 offline setup enabled ({cidr}) [Mock Mode]."
+                    if self._mock_eth_setup["enabledOnOffline"]
+                    else "Direct eth0 offline setup fallback disabled (Mock Mode)."
+                ),
+            }
+
+        return self._invoke_helper(
+            {
+                "action": "eth_setup",
+                "mode": sub,
+                "enabled": payload.get("enabled"),
+                "cidr": cidr,
+            }
+        )
+
+    def enter_wifi_client_mode(self, iface: str | None = None) -> dict[str, Any]:
+        if self.mock_mode:
+            self._mock_hotspot["active"] = False
+            self._mock_hotspot["clientCount"] = 0
+            if self._mock_nat["activeDirection"] == "eth_to_wifi":
+                self._mock_nat["activeDirection"] = "none"
+                self._mock_nat["ipForwarding"] = False
+            wlan = self._mock_interfaces["wlan0"]
+            if wlan.get("mode") == "ap":
+                wlan.update(
+                    {
+                        "state": "disconnected",
+                        "connected": False,
+                        "connectionName": None,
+                        "method": "dhcp",
+                        "ipv4": None,
+                        "cidr": None,
+                        "gateway": None,
+                        "ssid": None,
+                        "signal": None,
+                        "mode": "client",
+                    }
+                )
+            return {
+                "ok": True,
+                "message": "Switched wlan0 to Wi-Fi Client mode and scanned nearby networks (Mock Mode).",
+                "networks": self.scan_wifi(),
+            }
+
+        res = self._invoke_helper({"action": "wifi_client_mode", "iface": iface or ""})
+        networks = self.scan_wifi()
+        return {
+            "ok": True,
+            "message": res.get("message", "Switched Wi-Fi to client mode."),
+            "networks": networks,
+        }

@@ -66,7 +66,7 @@ export default function App() {
   const [logError, setLogError] = useState<string | null>(null);
 
   const [serviceBusy, setServiceBusy] = useState(false);
-  const [dgidEnabled, setDgidEnabled] = useState<boolean>(true);
+  const [dgidEnabled, setDgidEnabled] = useState<boolean>(false);
   const [dgidBusy, setDgidBusy] = useState<boolean>(false);
   const [updateState, setUpdateState] = useState<SystemUpdateStatus | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);

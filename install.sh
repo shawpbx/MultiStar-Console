@@ -684,14 +684,14 @@ systemctl daemon-reload
 systemctl enable --now multistarconsole-web.service
 systemctl enable --now multistarconsole-oled.service || true
 systemctl enable multistarconsole-hotspot-fallback.service 2>/dev/null || true
-# Do not auto-start YSFGateway, P25Gateway, or NXDNGateway on boot;
-# DGIdGateway and YSFParrot handle System Fusion routing and echo on boot.
-systemctl disable --now ysfgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true
-systemctl enable --now ysfparrot.service dgidgateway.service || true
+# Disable DGIdGateway, P25Gateway, and NXDNGateway by default on boot;
+# MMDVMHost monitors both DMR and YSF networks directly via YSFGateway + YSFParrot.
+systemctl disable --now dgidgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true
+systemctl enable --now ysfgateway.service ysfparrot.service || true
 systemctl enable --now mmdvmhost.service || true
 
-# Enable & start any configured per-DG-ID bridge instances (e.g. ysf2dmr-dgid10.ini -> multistar-ysf2dmr@10.service)
-if [[ -d "${CONFIG_DIR}/dgid" ]]; then
+# Only auto-enable per-DG-ID bridge instances if DGIdGateway is explicitly enabled
+if systemctl is-enabled --quiet dgidgateway.service 2>/dev/null && [[ -d "${CONFIG_DIR}/dgid" ]]; then
   for ini_path in "${CONFIG_DIR}"/dgid/ysf2*-dgid[0-9][0-9].ini; do
     [[ -f "${ini_path}" ]] || continue
     ini_base="$(basename "${ini_path}")"

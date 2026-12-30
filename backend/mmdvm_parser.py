@@ -33,9 +33,9 @@ END_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "YSF",
         re.compile(
-            r"^YSF,\s+received\s+(?P<source>RF|network)\s+(?:end of transmission|data lost)"
-            r"(?:\s+from\s+(?P<callsign>.+?)\s+to\s+(?P<target>.+?))?"
-            r"\s*,\s*(?P<duration>[\d.]+)\s+seconds"
+            r"^YSF,\s+received\s+(?P<source>RF|network)\s+(?:end of transmission|data lost|watchdog has expired)"
+            r"(?:\s+from\s+(?P<callsign>.+?)\s+to\s+(?P<target>[^,]+))?"
+            r"(?:\s*,\s*(?P<duration>[\d.]+)\s+seconds)?"
             r"(?:,\s*(?P<loss>[\d.]+)%\s+packet loss)?"
             r"(?:,\s*BER:\s*(?P<ber>[\d.]+)%)?",
             re.IGNORECASE,
@@ -88,7 +88,7 @@ START_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "YSF",
         re.compile(
-            r"^YSF,\s+received\s+(?P<source>RF|network)\s+(?:data|header)\s+from\s+(?P<callsign>.+?)\s+to\s+(?P<target>.+?)(?:\s+at\s+.+)?$",
+            r"^YSF,\s+received\s+(?P<source>RF|network)\s+(?:data|header|voice header)\s+from\s+(?P<callsign>.+?)\s+to\s+(?P<target>.+?)(?:\s+at\s+.+)?$",
             re.IGNORECASE,
         ),
     ),

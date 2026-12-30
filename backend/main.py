@@ -193,9 +193,9 @@ class RuntimeState:
         self.active_transmission: Optional[dict] = None
         self.mock_bridges: dict[str, bool] = {b: False for b in ALLOWED_BRIDGES}
         self.mock_ysf_services: dict[str, bool] = {
-            "ysfgateway": False,
+            "ysfgateway": True,
             "ysfparrot": True,
-            "dgidgateway": True,
+            "dgidgateway": False,
         }
         self.mock_dgid_instances: dict[str, bool] = {}
         self.mock_extra_services: dict[str, bool] = {
@@ -216,12 +216,12 @@ network_service = NetworkManagerService(config_dir=MMDVM_INI_PATH.parent, mock_m
 class ModeToggles(BaseModel):
     dmr: bool = True
     ysf: bool = True
-    dstar: bool = True
+    dstar: bool = False
     nxdn: bool = False
     p25: bool = False
     dmrNetwork: bool = True
     ysfNetwork: bool = True
-    dstarNetwork: bool = True
+    dstarNetwork: bool = False
     nxdnNetwork: bool = False
     p25Network: bool = False
 
@@ -428,13 +428,13 @@ def read_config_dict() -> dict:
         "description": parser.get("Info", "Description", fallback="").strip(),
         "dmrColorCode": _get_int(parser, "DMR", "ColorCode", 1),
         "modes": {
-            "dmr": _get_bool(parser, "DMR", "Enable", False),
-            "ysf": _get_bool(parser, "System Fusion", "Enable", False),
+            "dmr": _get_bool(parser, "DMR", "Enable", True),
+            "ysf": _get_bool(parser, "System Fusion", "Enable", True),
             "dstar": _get_bool(parser, "D-Star", "Enable", False),
             "nxdn": _get_bool(parser, "NXDN", "Enable", False),
             "p25": _get_bool(parser, "P25", "Enable", False),
-            "dmrNetwork": _get_bool(parser, "DMR Network", "Enable", False),
-            "ysfNetwork": _get_bool(parser, "System Fusion Network", "Enable", False),
+            "dmrNetwork": _get_bool(parser, "DMR Network", "Enable", True),
+            "ysfNetwork": _get_bool(parser, "System Fusion Network", "Enable", True),
             "dstarNetwork": _get_bool(parser, "D-Star Network", "Enable", False),
             "nxdnNetwork": _get_bool(parser, "NXDN Network", "Enable", False),
             "p25Network": _get_bool(parser, "P25 Network", "Enable", False),
@@ -1804,7 +1804,7 @@ def _read_ini_key(ini_path: Path, section: str, key: str) -> str:
 
 def _is_unit_running_safe(unit: str) -> bool:
     if MOCK_MODE:
-        return state.mock_running
+        return _get_mock_unit_running(unit)
     try:
         running, _, _, _ = _query_systemd_unit(unit)
         return running
@@ -3667,10 +3667,10 @@ MANAGED_SERVICE_CATALOG: list[dict] = [
         "defaultBoot": True,
     },
     {
-        "unit": "dgidgateway.service",
-        "name": "DGIdGateway",
+        "unit": "ysfgateway.service",
+        "name": "YSFGateway",
         "category": "gateway",
-        "description": "Yaesu System Fusion DG-ID multi-route gateway",
+        "description": "Yaesu System Fusion reflector gateway (default YSF router)",
         "defaultBoot": True,
     },
     {
@@ -3681,10 +3681,10 @@ MANAGED_SERVICE_CATALOG: list[dict] = [
         "defaultBoot": True,
     },
     {
-        "unit": "ysfgateway.service",
-        "name": "YSFGateway",
+        "unit": "dgidgateway.service",
+        "name": "DGIdGateway",
         "category": "gateway",
-        "description": "Legacy YSF reflector gateway (disabled on boot)",
+        "description": "Yaesu System Fusion DG-ID multi-route gateway (disabled by default)",
         "defaultBoot": False,
     },
     {
@@ -4203,6 +4203,50 @@ async def api_network_nat(request: Request):
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     status = await asyncio.to_thread(network_service.get_status)
     return {"ok": True, "message": res.get("message", "Updated NAT sharing settings."), "network": status}
+
+
+@app.post("/api/network/eth-setup")
+async def api_network_eth_setup(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        res = await asyncio.to_thread(
+            network_service.eth_setup_action,
+            str(body.get("mode") or "start"),
+            body,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    status = await asyncio.to_thread(network_service.get_status)
+    return {"ok": True, "message": res.get("message", "Updated direct eth0 setup mode."), "network": status}
+
+
+@app.post("/api/network/wifi/client-mode")
+async def api_network_wifi_client_mode(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    iface = str(body.get("iface") or "") if isinstance(body, dict) else ""
+    try:
+        res = await asyncio.to_thread(network_service.enter_wifi_client_mode, iface or None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    status = await asyncio.to_thread(network_service.get_status)
+    return {
+        "ok": True,
+        "message": res.get("message", "Switched Wi-Fi to client mode."),
+        "networks": res.get("networks", []),
+        "network": status,
+    }
 
 
 @app.get("/api/project-files")
