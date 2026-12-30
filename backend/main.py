@@ -96,6 +96,7 @@ DSTAR_REFLECTOR_RE = re.compile(r"^(REF|XRF|DCS|XLX)[0-9]{3}[A-Z]$")
 ALLOWED_SYSTEMD_UNITS = {
     "mmdvmhost.service",
     "multistarconsole-oled.service",
+    "dmrgateway.service",
     "ysfgateway.service",
     "ysfparrot.service",
     "dgidgateway.service",
@@ -126,6 +127,7 @@ INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("systemd/multistarconsole-hotspot-fallback.service", "ini", "systemd/multistarconsole-hotspot-fallback.service"),
     ("systemd/multistarconsole-oled.service", "ini", "systemd/multistarconsole-oled.service"),
     ("systemd/mmdvmhost.service", "ini", "systemd/mmdvmhost.service"),
+    ("systemd/dmrgateway.service", "ini", "systemd/dmrgateway.service"),
     ("systemd/ysfgateway.service", "ini", "systemd/ysfgateway.service"),
     ("systemd/ysfparrot.service", "ini", "systemd/ysfparrot.service"),
     ("systemd/dgidgateway.service", "ini", "systemd/dgidgateway.service"),
@@ -143,6 +145,7 @@ INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("beacon/conflictEngine.ts", "typescript", "beacon/conflictEngine.ts"),
     ("systemd/multistarconsole-mosquitto.conf", "text", "systemd/multistarconsole-mosquitto.conf"),
     ("config/MMDVM.ini", "ini", "config/MMDVM.ini"),
+    ("config/DMRGateway.ini", "ini", "config/DMRGateway.ini"),
     ("config/YSFGateway.ini", "ini", "config/YSFGateway.ini"),
     ("config/DGIdGateway.ini", "ini", "config/DGIdGateway.ini"),
     ("config/P25Gateway.ini", "ini", "config/P25Gateway.ini"),
@@ -199,6 +202,7 @@ class RuntimeState:
         }
         self.mock_dgid_instances: dict[str, bool] = {}
         self.mock_extra_services: dict[str, bool] = {
+            "dmrgateway.service": True,
             "p25gateway.service": False,
             "nxdngateway.service": False,
             "multistarconsole-oled.service": True,
@@ -499,9 +503,12 @@ def write_config_preserving_comments(payload: MmdvmConfigPayload) -> None:
     dmr_net_updates: dict[str, str] = {
         "Enable": "1" if payload.modes.dmrNetwork else "0",
         "Type": payload.dmrNetwork.type,
+        "LocalAddress": "127.0.0.1",
+        "LocalPort": str(payload.dmrNetwork.localPort),
+        "GatewayAddress": "127.0.0.1",
+        "GatewayPort": "62031",
         "RemoteAddress": payload.dmrNetwork.remoteAddress,
         "RemotePort": str(payload.dmrNetwork.remotePort),
-        "LocalPort": str(payload.dmrNetwork.localPort),
         "Jitter": str(payload.dmrNetwork.jitter),
         "Slot1": "1" if payload.dmrNetwork.slot1 else "0",
         "Slot2": "1" if payload.dmrNetwork.slot2 else "0",
@@ -695,6 +702,47 @@ def _sync_gateway_station_identity(payload: MmdvmConfigPayload) -> None:
     _patch_ini_file(cfg_dir / "DGIdGateway.ini", ysf_identity)
     _patch_ini_file(cfg_dir / "P25Gateway.ini", {"General": {"Callsign": payload.callsign}})
     _patch_ini_file(cfg_dir / "NXDNGateway.ini", {"General": {"Callsign": payload.callsign}})
+
+    dmrgw_ini = cfg_dir / "DMRGateway.ini"
+    if dmrgw_ini.is_file():
+        dmrgw_net1: dict[str, str] = {
+            "Enabled": "1" if payload.modes.dmrNetwork else "0",
+            "Address": payload.dmrNetwork.remoteAddress,
+            "Port": str(payload.dmrNetwork.remotePort),
+        }
+        if payload.dmrNetwork.clearPassword:
+            dmrgw_net1["Password"] = ""
+        elif payload.dmrNetwork.password:
+            dmrgw_net1["Password"] = payload.dmrNetwork.password
+        _patch_ini_file(
+            dmrgw_ini,
+            {
+                "General": {
+                    "Id": effective_dmr_id,
+                    "RptAddress": "127.0.0.1",
+                    "RptPort": str(payload.dmrNetwork.localPort),
+                    "LocalAddress": "127.0.0.1",
+                    "LocalPort": "62031",
+                },
+                "Info": {
+                    "Callsign": payload.callsign,
+                    "RXFrequency": str(payload.rxFrequency),
+                    "TXFrequency": str(payload.txFrequency),
+                    "Power": str(payload.power),
+                    "ColorCode": str(payload.dmrColorCode),
+                    "Duplex": "1" if payload.duplex else "0",
+                    "Slot1": "1" if payload.dmrNetwork.slot1 else "0",
+                    "Slot2": "1" if payload.dmrNetwork.slot2 else "0",
+                    "Latitude": f"{payload.latitude:.4f}",
+                    "Longitude": f"{payload.longitude:.4f}",
+                    "Height": str(payload.height),
+                    "Location": payload.location,
+                    "Description": payload.description,
+                },
+                "DMR Network 1": dmrgw_net1,
+            },
+        )
+        _restart_unit_if_available("dmrgateway.service")
 
 
 # ---------------------------------------------------------------------------
@@ -1925,10 +1973,14 @@ def _apply_mode_connection(mode: str, raw_target: Optional[str], slot: Optional[
 
     if mode == "dmr":
         resolved_slot = 1 if slot == 1 else 2
-        existing = _read_ini_key(MMDVM_INI_PATH, "DMR Network", "Options")
+        dmrgw_ini = cfg_dir / "DMRGateway.ini"
+        existing = _read_ini_key(MMDVM_INI_PATH, "DMR Network", "Options") or _read_ini_key(dmrgw_ini, "DMR Network 1", "Options")
         if raw_target is None:
             next_opts = _update_dmr_options_link(existing, None, resolved_slot)
             _patch_ini_file(MMDVM_INI_PATH, {"DMR Network": {"Options": next_opts}})
+            if dmrgw_ini.is_file():
+                _patch_ini_file(dmrgw_ini, {"DMR Network 1": {"Options": next_opts}})
+                _restart_unit_if_available("dmrgateway.service")
             _restart_unit_if_available(MMDVM_SERVICE)
             state.connection_updated_at["dmr"] = now_iso
             if MOCK_MODE:
@@ -1943,10 +1995,13 @@ def _apply_mode_connection(mode: str, raw_target: Optional[str], slot: Optional[
             raise HTTPException(status_code=400, detail="DMR Talkgroup must be between 1 and 16777215.")
         next_opts = _update_dmr_options_link(existing, tg_num, resolved_slot)
         _patch_ini_file(MMDVM_INI_PATH, {"DMR Network": {"Options": next_opts}})
+        if dmrgw_ini.is_file():
+            _patch_ini_file(dmrgw_ini, {"DMR Network 1": {"Options": next_opts}})
+            _restart_unit_if_available("dmrgateway.service")
         _restart_unit_if_available(MMDVM_SERVICE)
         state.connection_updated_at["dmr"] = now_iso
         if MOCK_MODE:
-            append_log_line(f"M: {ts} DMR Slot {resolved_slot}, linked static talkgroup TG {tg_num} via MMDVM.ini")
+            append_log_line(f"M: {ts} DMR Slot {resolved_slot}, linked static talkgroup TG {tg_num} via DMRGateway")
         return f"Linked DMR Slot {resolved_slot} to TG {tg_num}."
 
     if mode == "ysf":
@@ -3685,6 +3740,13 @@ MANAGED_SERVICE_CATALOG: list[dict] = [
         "name": "MMDVMHost",
         "category": "core",
         "description": "Multi-mode digital voice modem host daemon",
+        "defaultBoot": True,
+    },
+    {
+        "unit": "dmrgateway.service",
+        "name": "DMRGateway",
+        "category": "gateway",
+        "description": "DMR network gateway bridging MMDVMHost to BrandMeister / DMR masters",
         "defaultBoot": True,
     },
     {

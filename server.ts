@@ -60,6 +60,7 @@ const DSTAR_REFLECTOR_RE = /^(REF|XRF|DCS|XLX)[0-9]{3}[A-Z]$/;
 const ALLOWED_SYSTEMD_UNITS = new Set<string>([
   'mmdvmhost.service',
   'multistarconsole-oled.service',
+  'dmrgateway.service',
   'ysfgateway.service',
   'ysfparrot.service',
   'dgidgateway.service',
@@ -103,6 +104,11 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
     label: 'systemd/mmdvmhost.service',
     language: 'ini',
     relPath: 'systemd/mmdvmhost.service',
+  },
+  'systemd/dmrgateway.service': {
+    label: 'systemd/dmrgateway.service',
+    language: 'ini',
+    relPath: 'systemd/dmrgateway.service',
   },
   'systemd/ysfgateway.service': {
     label: 'systemd/ysfgateway.service',
@@ -185,6 +191,7 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
     relPath: 'systemd/multistarconsole-mosquitto.conf',
   },
   'config/MMDVM.ini': { label: 'config/MMDVM.ini', language: 'ini', relPath: 'config/MMDVM.ini' },
+  'config/DMRGateway.ini': { label: 'config/DMRGateway.ini', language: 'ini', relPath: 'config/DMRGateway.ini' },
   'config/YSFGateway.ini': { label: 'config/YSFGateway.ini', language: 'ini', relPath: 'config/YSFGateway.ini' },
   'config/DGIdGateway.ini': { label: 'config/DGIdGateway.ini', language: 'ini', relPath: 'config/DGIdGateway.ini' },
   'config/P25Gateway.ini': { label: 'config/P25Gateway.ini', language: 'ini', relPath: 'config/P25Gateway.ini' },
@@ -592,9 +599,12 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
   const dmrNetworkUpdates: Record<string, string> = {
     Enable: modes.dmrNetwork ? '1' : '0',
     Type: dmrNetType,
+    LocalAddress: '127.0.0.1',
+    LocalPort: String(localPort),
+    GatewayAddress: '127.0.0.1',
+    GatewayPort: '62031',
     RemoteAddress: remoteAddress,
     RemotePort: String(remotePort),
-    LocalPort: String(localPort),
     Jitter: String(jitter),
     Slot1: dmrNetRaw.slot1 === false ? '0' : '1',
     Slot2: dmrNetRaw.slot2 === false ? '0' : '1',
@@ -742,6 +752,44 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
       patchIniFilePreservingComments(gwPath, { General: { Callsign: callsign } });
     }
   }
+  const dmrgwPath = path.join(cfgDir, 'DMRGateway.ini');
+  if (fs.existsSync(dmrgwPath)) {
+    const dmrgwNet1: Record<string, string> = {
+      Enabled: modes.dmrNetwork ? '1' : '0',
+      Address: remoteAddress,
+      Port: String(remotePort),
+    };
+    if (clearPassword) {
+      dmrgwNet1.Password = '';
+    } else if (incomingPassword.length > 0) {
+      dmrgwNet1.Password = incomingPassword;
+    }
+    patchIniFilePreservingComments(dmrgwPath, {
+      General: {
+        Id: effectiveDmrId,
+        RptAddress: '127.0.0.1',
+        RptPort: String(localPort),
+        LocalAddress: '127.0.0.1',
+        LocalPort: '62031',
+      },
+      Info: {
+        Callsign: callsign,
+        RXFrequency: String(rxFrequency),
+        TXFrequency: String(txFrequency),
+        Power: String(power),
+        ColorCode: String(dmrColorCode),
+        Duplex: duplex ? '1' : '0',
+        Slot1: dmrNetRaw.slot1 === false ? '0' : '1',
+        Slot2: dmrNetRaw.slot2 === false ? '0' : '1',
+        Latitude: latitude.toFixed(4),
+        Longitude: longitude.toFixed(4),
+        Height: String(height),
+        Location: location,
+        Description: description,
+      },
+      'DMR Network 1': dmrgwNet1,
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -762,6 +810,7 @@ const mockYsfServices: Record<string, boolean> = {
 };
 
 const mockExtraServices: Record<string, boolean> = {
+  'dmrgateway.service': true,
   'p25gateway.service': false,
   'nxdngateway.service': false,
   'multistarconsole-oled.service': true,
@@ -1272,14 +1321,26 @@ async function applyModeConnection(mode: DigitalModeId, rawTarget: string | null
 
   if (mode === 'dmr') {
     const slot: 1 | 2 = Number(rawSlot) === 1 ? 1 : 2;
+    const dmrgwPath = path.join(cfgDir, 'DMRGateway.ini');
     const mmdvmSections = fs.existsSync(MMDVM_INI_PATH)
       ? parseIniToSections(fs.readFileSync(MMDVM_INI_PATH, 'utf-8'))
       : {};
-    const existingOptions = (mmdvmSections['DMR Network']?.['Options'] || '').trim();
+    const dmrgwSections = fs.existsSync(dmrgwPath)
+      ? parseIniToSections(fs.readFileSync(dmrgwPath, 'utf-8'))
+      : {};
+    const existingOptions = (
+      mmdvmSections['DMR Network']?.['Options'] ||
+      dmrgwSections['DMR Network 1']?.['Options'] ||
+      ''
+    ).trim();
 
     if (rawTarget === null) {
       const nextOptions = updateDmrOptionsLink(existingOptions, null, slot);
       patchIniFilePreservingComments(MMDVM_INI_PATH, { 'DMR Network': { Options: nextOptions } });
+      if (fs.existsSync(dmrgwPath)) {
+        patchIniFilePreservingComments(dmrgwPath, { 'DMR Network 1': { Options: nextOptions } });
+        await restartUnitIfAvailable('dmrgateway.service');
+      }
       await restartUnitIfAvailable(MMDVM_SERVICE);
       connectionUpdatedAt.dmr = new Date().toISOString();
       if (MOCK_MODE) {
@@ -1298,10 +1359,14 @@ async function applyModeConnection(mode: DigitalModeId, rawTarget: string | null
     }
     const nextOptions = updateDmrOptionsLink(existingOptions, tgNum, slot);
     patchIniFilePreservingComments(MMDVM_INI_PATH, { 'DMR Network': { Options: nextOptions } });
+    if (fs.existsSync(dmrgwPath)) {
+      patchIniFilePreservingComments(dmrgwPath, { 'DMR Network 1': { Options: nextOptions } });
+      await restartUnitIfAvailable('dmrgateway.service');
+    }
     await restartUnitIfAvailable(MMDVM_SERVICE);
     connectionUpdatedAt.dmr = new Date().toISOString();
     if (MOCK_MODE) {
-      appendLogLineAndBroadcast(`M: ${ts} DMR Slot ${slot}, linked static talkgroup TG ${tgNum} via MMDVM.ini`);
+      appendLogLineAndBroadcast(`M: ${ts} DMR Slot ${slot}, linked static talkgroup TG ${tgNum} via DMRGateway`);
     }
     return { message: `Linked DMR Slot ${slot} to TG ${tgNum}.` };
   }
@@ -4196,6 +4261,13 @@ async function startServer() {
       name: 'MMDVMHost',
       category: 'core',
       description: 'Multi-mode digital voice modem host daemon',
+      defaultBoot: true,
+    },
+    {
+      unit: 'dmrgateway.service',
+      name: 'DMRGateway',
+      category: 'gateway',
+      description: 'DMR network gateway bridging MMDVMHost to BrandMeister / DMR masters',
       defaultBoot: true,
     },
     {

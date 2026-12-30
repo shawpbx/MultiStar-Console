@@ -1,0 +1,18 @@
+[Unit]
+Description=DMRGateway Digital Mobile Radio Gateway
+After=network-online.target mosquitto.service
+Wants=network-online.target mosquitto.service
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+WorkingDirectory=/var/log/mmdvm
+ExecStart=/usr/local/bin/DMRGateway /etc/mmdvmhost/DMRGateway.ini
+StandardOutput=append:/var/log/mmdvm/dmrgateway-stdout.log
+StandardError=append:/var/log/mmdvm/dmrgateway-stderr.log
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

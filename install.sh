@@ -380,6 +380,11 @@ git clone --depth 1 https://github.com/g4klx/MMDVMHost.git "${BUILD_DIR}/MMDVMHo
 build_make_target "${BUILD_DIR}/MMDVMHost"
 install_compiled_binary "${BUILD_DIR}/MMDVMHost" "MMDVMHost" "MMDVMHost" "MMDVM-Host"
 
+log "Building DMRGateway (jobs: ${BUILD_JOBS})..."
+git clone --depth 1 https://github.com/g4klx/DMRGateway.git "${BUILD_DIR}/DMRGateway"
+build_make_target "${BUILD_DIR}/DMRGateway"
+install_compiled_binary "${BUILD_DIR}/DMRGateway" "DMRGateway" "DMRGateway" "DMR-Gateway"
+
 log "Building YSFGateway, YSFParrot, and DGIdGateway..."
 git clone --depth 1 https://github.com/g4klx/YSFClients.git "${BUILD_DIR}/YSFClients"
 build_make_target "${BUILD_DIR}/YSFClients/YSFGateway"
@@ -420,13 +425,16 @@ log "Installing clean default configs into ${CONFIG_DIR} and log dir ${LOG_DIR}.
 install -d -m 0770 -o mmdvm -g mmdvm "${CONFIG_DIR}"
 install -d -m 2770 -o mmdvm -g mmdvm "${CONFIG_DIR}/dgid"
 install -d -m 0775 -o mmdvm -g mmdvm "${LOG_DIR}"
-install -d -m 0755 /usr/local/share/p25gateway/Audio /usr/local/share/nxdngateway/Audio
+install -d -m 0755 /usr/local/share/p25gateway/Audio /usr/local/share/nxdngateway/Audio /usr/local/share/dmrgateway/Audio
 
-for cfg in MMDVM.ini YSFGateway.ini DGIdGateway.ini P25Gateway.ini NXDNGateway.ini CrossMode.ini; do
+for cfg in MMDVM.ini DMRGateway.ini YSFGateway.ini DGIdGateway.ini P25Gateway.ini NXDNGateway.ini CrossMode.ini; do
   if [[ ! -f "${CONFIG_DIR}/${cfg}" ]]; then
     install -m 0660 -o mmdvm -g mmdvm "${SCRIPT_DIR}/config/${cfg}" "${CONFIG_DIR}/${cfg}"
   fi
 done
+if [[ -d "${BUILD_DIR}/DMRGateway/Audio" ]]; then
+  cp -rn "${BUILD_DIR}/DMRGateway/Audio/." /usr/local/share/dmrgateway/Audio/
+fi
 
 # Copy upstream host lists and audio assets when present (never overwriting user edits)
 if [[ -f "${BUILD_DIR}/YSFClients/YSFGateway/YSFHosts.txt" && ! -f "${CONFIG_DIR}/YSFHosts.txt" ]]; then
@@ -512,7 +520,7 @@ if systemctl list-unit-files dockstar-web.service >/dev/null 2>&1; then
   rm -rf /etc/systemd/system/dockstar-web.service.d
 fi
 
-for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
+for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service mmdvmhost.service dmrgateway.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
   install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
 if [[ -f "${INSTALL_DIR}/scripts/multistarconsole-net.py" ]]; then
@@ -558,6 +566,9 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /usr/bin/systemctl start multistarconsole-oled.service, \
   /usr/bin/systemctl stop multistarconsole-oled.service, \
   /usr/bin/systemctl restart multistarconsole-oled.service, \
+  /usr/bin/systemctl start dmrgateway.service, \
+  /usr/bin/systemctl stop dmrgateway.service, \
+  /usr/bin/systemctl restart dmrgateway.service, \
   /usr/bin/systemctl start ysfgateway.service, \
   /usr/bin/systemctl stop ysfgateway.service, \
   /usr/bin/systemctl restart ysfgateway.service, \
@@ -594,6 +605,9 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /bin/systemctl start multistarconsole-oled.service, \
   /bin/systemctl stop multistarconsole-oled.service, \
   /bin/systemctl restart multistarconsole-oled.service, \
+  /bin/systemctl start dmrgateway.service, \
+  /bin/systemctl stop dmrgateway.service, \
+  /bin/systemctl restart dmrgateway.service, \
   /bin/systemctl start ysfgateway.service, \
   /bin/systemctl stop ysfgateway.service, \
   /bin/systemctl restart ysfgateway.service, \
@@ -685,9 +699,9 @@ systemctl enable --now multistarconsole-web.service
 systemctl enable --now multistarconsole-oled.service || true
 systemctl enable multistarconsole-hotspot-fallback.service 2>/dev/null || true
 # Disable DGIdGateway, P25Gateway, and NXDNGateway by default on boot;
-# MMDVMHost monitors both DMR and YSF networks directly via YSFGateway + YSFParrot.
+# MMDVMHost monitors both DMR (via DMRGateway) and YSF (via YSFGateway + YSFParrot).
 systemctl disable --now dgidgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true
-systemctl enable --now ysfgateway.service ysfparrot.service || true
+systemctl enable --now dmrgateway.service ysfgateway.service ysfparrot.service || true
 systemctl enable --now mmdvmhost.service || true
 
 # Only auto-enable per-DG-ID bridge instances if DGIdGateway is explicitly enabled

@@ -160,16 +160,132 @@ if [[ (! -x /usr/local/bin/YSF2DMR || ! -x /usr/local/bin/YSF2P25 || ! -x /usr/l
   fi
 fi
 
-# Seed default DGIdGateway.ini and /etc/mmdvmhost/dgid directory if absent (never overwriting user edits)
+# Build missing DMRGateway binary required by modern g4klx/MMDVMHost [DMR Network]
+if [[ ! -x /usr/local/bin/DMRGateway ]] && command -v make >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1; then
+  write_state "updating" "building-dmrgateway" "Compiling DMRGateway from g4klx/DMRGateway..." "${NEW_COMMIT}"
+  DMR_JOBS=1
+  if [[ "${MEM_TOTAL_MB}" -ge 2048 ]]; then
+    DMR_JOBS="$(nproc 2>/dev/null || echo 2)"
+    [[ "${DMR_JOBS}" -gt 2 ]] && DMR_JOBS=2
+  fi
+  if git clone --depth 1 https://github.com/g4klx/DMRGateway.git "${TMP_DIR}/DMRGateway" >/dev/null 2>&1; then
+    if [[ -f "${TMP_DIR}/DMRGateway/Makefile" ]] && grep -q '^GitVersion\.h:' "${TMP_DIR}/DMRGateway/Makefile"; then
+      make -C "${TMP_DIR}/DMRGateway" GitVersion.h >/dev/null 2>&1 || true
+    fi
+    make -C "${TMP_DIR}/DMRGateway" -j"${DMR_JOBS}" >/dev/null 2>&1 || make -C "${TMP_DIR}/DMRGateway" -j1 >/dev/null 2>&1 || true
+    for cand in DMRGateway DMR-Gateway; do
+      if [[ -x "${TMP_DIR}/DMRGateway/${cand}" ]]; then
+        install -m 0755 "${TMP_DIR}/DMRGateway/${cand}" /usr/local/bin/DMRGateway
+        break
+      fi
+    done
+    if [[ -d "${TMP_DIR}/DMRGateway/Audio" ]]; then
+      install -d -m 0755 /usr/local/share/dmrgateway/Audio
+      cp -rn "${TMP_DIR}/DMRGateway/Audio/." /usr/local/share/dmrgateway/Audio/ 2>/dev/null || true
+    fi
+  fi
+fi
+
+# Seed default DGIdGateway.ini, DMRGateway.ini, and repair MMDVM.ini [DMR Network] gateway socket keys
 if [[ -d /etc/mmdvmhost ]]; then
   install -d -m 2770 -o mmdvm -g mmdvm /etc/mmdvmhost/dgid
   chmod 2770 /etc/mmdvmhost/dgid 2>/dev/null || true
   if [[ ! -f /etc/mmdvmhost/DGIdGateway.ini && -f "${INSTALL_DIR}/config/DGIdGateway.ini" ]]; then
     install -m 0660 -o mmdvm -g mmdvm "${INSTALL_DIR}/config/DGIdGateway.ini" /etc/mmdvmhost/DGIdGateway.ini
   fi
+  if [[ ! -f /etc/mmdvmhost/DMRGateway.ini && -f "${INSTALL_DIR}/config/DMRGateway.ini" ]]; then
+    install -m 0660 -o mmdvm -g mmdvm "${INSTALL_DIR}/config/DMRGateway.ini" /etc/mmdvmhost/DMRGateway.ini
+  fi
+  python3 - <<'PYEOF' || true
+import configparser
+from pathlib import Path
+
+mmdvm_path = Path("/etc/mmdvmhost/MMDVM.ini")
+dmrgw_path = Path("/etc/mmdvmhost/DMRGateway.ini")
+
+def patch_ini(path: Path, updates: dict[str, dict[str, str]]) -> None:
+    if not path.is_file():
+        return
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    out: list[str] = []
+    sec = None
+    applied = {s: set() for s in updates}
+    def flush(s):
+        if s and s in updates:
+            for k, v in updates[s].items():
+                if k not in applied[s]:
+                    out.append(f"{k}={v}")
+                    applied[s].add(k)
+    for line in lines:
+        st = line.strip()
+        if st.startswith("[") and st.endswith("]"):
+            flush(sec)
+            sec = st[1:-1].strip()
+            out.append(line)
+            continue
+        if sec in updates and "=" in line and not st.startswith(("#", ";")):
+            key = line.split("=", 1)[0].strip()
+            if key in updates[sec]:
+                out.append(f"{key}={updates[sec][key]}")
+                applied[sec].add(key)
+                continue
+        out.append(line)
+    flush(sec)
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+if mmdvm_path.is_file():
+    p = configparser.ConfigParser(interpolation=None)
+    p.optionxform = str
+    p.read(mmdvm_path, encoding="utf-8")
+    dmr_patch: dict[str, str] = {}
+    if not p.get("DMR Network", "LocalAddress", fallback="").strip():
+        dmr_patch["LocalAddress"] = "127.0.0.1"
+    if not p.get("DMR Network", "LocalPort", fallback="").strip():
+        dmr_patch["LocalPort"] = "62032"
+    if not p.get("DMR Network", "GatewayAddress", fallback="").strip():
+        dmr_patch["GatewayAddress"] = "127.0.0.1"
+    if not p.get("DMR Network", "GatewayPort", fallback="").strip() or p.get("DMR Network", "GatewayPort", fallback="0").strip() == "0":
+        dmr_patch["GatewayPort"] = "62031"
+    if dmr_patch:
+        patch_ini(mmdvm_path, {"DMR Network": dmr_patch})
+
+    if dmrgw_path.is_file():
+        dp = configparser.ConfigParser(interpolation=None)
+        dp.optionxform = str
+        dp.read(dmrgw_path, encoding="utf-8")
+        if dp.get("Info", "Callsign", fallback="N0CALL").strip() == "N0CALL":
+            gw_updates = {
+                "General": {
+                    "Id": p.get("General", "Id", fallback="1234567").strip(),
+                    "RptAddress": "127.0.0.1",
+                    "RptPort": p.get("DMR Network", "LocalPort", fallback="62032").strip() or "62032",
+                    "LocalAddress": "127.0.0.1",
+                    "LocalPort": "62031",
+                },
+                "Info": {
+                    "Callsign": p.get("General", "Callsign", fallback="N0CALL").strip(),
+                    "RXFrequency": p.get("Modem", "RXFrequency", fallback=p.get("Info", "RXFrequency", fallback="430000000")).strip(),
+                    "TXFrequency": p.get("Modem", "TXFrequency", fallback=p.get("Info", "TXFrequency", fallback="430000000")).strip(),
+                    "ColorCode": p.get("DMR", "ColorCode", fallback="1").strip(),
+                    "Duplex": p.get("General", "Duplex", fallback="0").strip(),
+                    "Slot1": p.get("DMR Network", "Slot1", fallback="0").strip(),
+                    "Slot2": p.get("DMR Network", "Slot2", fallback="1").strip(),
+                },
+                "DMR Network 1": {
+                    "Enabled": p.get("DMR Network", "Enable", fallback="1").strip(),
+                    "Address": p.get("DMR Network", "RemoteAddress", fallback="3102.master.brandmeister.network").strip() or "3102.master.brandmeister.network",
+                    "Port": p.get("DMR Network", "RemotePort", fallback="62031").strip() or "62031",
+                    "Password": p.get("DMR Network", "Password", fallback="").strip(),
+                    "Options": p.get("DMR Network", "Options", fallback="").strip(),
+                },
+            }
+            patch_ini(dmrgw_path, gw_updates)
+PYEOF
+  chown mmdvm:mmdvm /etc/mmdvmhost/MMDVM.ini /etc/mmdvmhost/DMRGateway.ini 2>/dev/null || true
+  chmod 0660 /etc/mmdvmhost/MMDVM.ini /etc/mmdvmhost/DMRGateway.ini 2>/dev/null || true
 fi
 
-for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service mmdvmhost.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
+for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service mmdvmhost.service dmrgateway.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
   if [[ -f "${INSTALL_DIR}/systemd/${unit}" ]]; then
     install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
   fi
@@ -282,14 +398,34 @@ EOF
   fi
   rm -f "${SUDO_NET_TMP}"
 fi
+if ! grep -q "dmrgateway.service" /etc/sudoers.d/multistarconsole /etc/sudoers.d/multistarconsole-dmrgateway 2>/dev/null; then
+  SUDO_DMR_TMP="$(mktemp)"
+  cat > "${SUDO_DMR_TMP}" <<'EOF'
+Cmnd_Alias MULTISTARCONSOLE_DMRGW = \
+  /usr/bin/systemctl start dmrgateway.service, \
+  /usr/bin/systemctl stop dmrgateway.service, \
+  /usr/bin/systemctl restart dmrgateway.service, \
+  /bin/systemctl start dmrgateway.service, \
+  /bin/systemctl stop dmrgateway.service, \
+  /bin/systemctl restart dmrgateway.service
+multistarconsole ALL=(root) NOPASSWD: MULTISTARCONSOLE_DMRGW
+EOF
+  if visudo -cf "${SUDO_DMR_TMP}" >/dev/null 2>&1; then
+    install -m 0440 -o root -g root "${SUDO_DMR_TMP}" /etc/sudoers.d/multistarconsole-dmrgateway
+  fi
+  rm -f "${SUDO_DMR_TMP}"
+fi
 systemctl daemon-reload
 systemctl enable multistarconsole-hotspot-fallback.service 2>/dev/null || true
 # Disable DGIdGateway, P25Gateway, and NXDNGateway by default on boot;
-# keep YSFGateway & YSFParrot enabled for direct YSF + DMR monitoring.
+# keep DMRGateway, YSFGateway & YSFParrot enabled for DMR + YSF monitoring.
 systemctl disable --now dgidgateway.service p25gateway.service nxdngateway.service 2>/dev/null || true
 if [[ -f /etc/mmdvmhost/YSFGateway.ini ]]; then
   sed -i 's/^[[:space:]]*RptPort[[:space:]]*=.*/RptPort=3200/' /etc/mmdvmhost/YSFGateway.ini || true
   sed -i 's/^[[:space:]]*LocalPort[[:space:]]*=.*/LocalPort=4200/' /etc/mmdvmhost/YSFGateway.ini || true
+fi
+if [[ -x /usr/local/bin/DMRGateway ]]; then
+  systemctl enable --now dmrgateway.service 2>/dev/null || true
 fi
 if [[ -x /usr/local/bin/YSFGateway ]]; then
   systemctl enable --now ysfgateway.service 2>/dev/null || true
@@ -311,11 +447,12 @@ fi
 write_state "completed" "restarting" "Updated to ${NEW_COMMIT} (${NEW_SUBJECT}). Restarting dashboard..." "${NEW_COMMIT}"
 
 systemctl restart multistarconsole-oled.service 2>/dev/null || true
-for gw in ysfgateway.service ysfparrot.service dgidgateway.service; do
+for gw in dmrgateway.service ysfgateway.service ysfparrot.service dgidgateway.service; do
   if systemctl is-active --quiet "${gw}" 2>/dev/null; then
     systemctl restart "${gw}" 2>/dev/null || true
   fi
 done
+systemctl restart mmdvmhost.service 2>/dev/null || true
 
 # Restart the web service asynchronously after a short grace delay so the browser receives the final status
 if command -v systemd-run >/dev/null 2>&1; then
