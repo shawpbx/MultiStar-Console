@@ -1,10 +1,11 @@
 import { useState, type FormEvent } from 'react';
-import { KeyRound, LogOut, Menu, X } from 'lucide-react';
+import { KeyRound, LogOut, Menu, Monitor, X } from 'lucide-react';
 import type { NavTab } from '../types';
 
 interface TopBarProps {
   activeTab: NavTab;
   onOpenMobileMenu: () => void;
+  onLaunchKiosk?: () => void;
   username?: string | null;
   envPasswordConfigured?: boolean;
   onLogout?: () => void;
@@ -33,6 +34,7 @@ const SETUP_TABS = new Set<NavTab>(['config', 'network', 'service', 'logs', 'ins
 export function TopBar({
   activeTab,
   onOpenMobileMenu,
+  onLaunchKiosk,
   username,
   envPasswordConfigured,
   onLogout,
@@ -103,36 +105,48 @@ export function TopBar({
           </div>
         </div>
 
-        {username && (
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="hidden sm:inline text-xs font-mono text-slate-400 whitespace-nowrap">
-              {username}
-            </span>
-            {!envPasswordConfigured && onChangePassword && (
-              <button
-                type="button"
-                onClick={() => {
-                  setPwError(null);
-                  setPwModalOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#243247] bg-[#111722] text-slate-300 hover:text-slate-100 hover:border-cyan-500/40 transition-colors whitespace-nowrap shrink-0"
-              >
-                <KeyRound className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
-                <span className="hidden md:inline">Password</span>
-              </button>
-            )}
-            {onLogout && (
-              <button
-                type="button"
-                onClick={onLogout}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#243247] bg-[#111722] text-slate-300 hover:text-rose-200 hover:border-rose-500/40 transition-colors whitespace-nowrap shrink-0"
-              >
-                <LogOut className="h-3.5 w-3.5 shrink-0" />
-                <span>Sign Out</span>
-              </button>
-            )}
-          </div>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {onLaunchKiosk && (
+            <button
+              type="button"
+              onClick={onLaunchKiosk}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-[#38BDF8]/45 bg-[#38BDF8]/12 text-[#38BDF8] hover:bg-[#38BDF8]/20 hover:text-sky-200 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38BDF8]"
+            >
+              <Monitor className="h-3.5 w-3.5 shrink-0" />
+              <span>Launch Kiosk View</span>
+            </button>
+          )}
+          {username && (
+            <>
+              <span className="hidden sm:inline text-xs font-mono text-slate-400 whitespace-nowrap">
+                {username}
+              </span>
+              {!envPasswordConfigured && onChangePassword && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPwError(null);
+                    setPwModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#243247] bg-[#111722] text-slate-300 hover:text-slate-100 hover:border-cyan-500/40 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <KeyRound className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+                  <span className="hidden md:inline">Password</span>
+                </button>
+              )}
+              {onLogout && (
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#243247] bg-[#111722] text-slate-300 hover:text-rose-200 hover:border-rose-500/40 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <LogOut className="h-3.5 w-3.5 shrink-0" />
+                  <span>Sign Out</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
       </header>
 
       {pwModalOpen && (

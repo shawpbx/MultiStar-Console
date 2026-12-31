@@ -13,9 +13,9 @@ A native Linux **MMDVM digital voice hotspot dashboard and configuration manager
 
 ## Supported Systems
 
-- **Raspberry Pi OS 12 (Bookworm)** and **13 (Trixie)** on Raspberry Pi 4 / 5 (`arm64` / `armhf`)
+- **Raspberry Pi OS 12 (Bookworm)** and **13 (Trixie)** on Raspberry Pi 3 / 4 / 5 (`arm64` / `armhf`), plus **Banana Pi** and **NVIDIA Jetson Nano**
 - **Debian 12 (Bookworm)** and **13 (Trixie)** (`amd64` / `arm64` / `armhf`)
-- **Hardware**: USB MMDVM modem (`/dev/ttyACM*`, `/dev/ttyUSB*`) or Raspberry Pi GPIO Simplex / Duplex MMDVM hat (`/dev/ttyAMA0`), plus optional I2C OLED display (`/dev/i2c-1`)
+- **Hardware**: USB MMDVM modem (`/dev/ttyACM*`, `/dev/ttyUSB*`) or Raspberry Pi GPIO Simplex / Duplex MMDVM hat (`/dev/ttyAMA0`), optional I2C OLED display (`/dev/i2c-1`), and plug-and-play 7" capacitive touchscreens (**ELECROW 7" 1024×600 IPS HD HDMI** or Official Pi 7" 800×480)
 
 ---
 
@@ -69,6 +69,41 @@ sudo reboot
 4. Choose your **Hardware Profile** (USB modem or Raspberry Pi GPIO Simplex / Duplex) and verify the detected serial port (`/dev/ttyACM0` or `/dev/ttyAMA0`).
 5. Optionally enable **OLED Display** (`Type=3` for 0.96" SSD1306 or `Type=6` for 1.3" SH1106).
 6. Enable your desired digital modes (DMR, YSF, D-Star, P25, NXDN) and click **Save & Restart MMDVMHost**.
+
+---
+
+## 7-Inch Touchscreen Kiosk Mode (ELECROW 1024×600 IPS HD & Pi 7")
+
+MultiStarConsole includes a touch-first Kiosk UI at `/kiosk` (also accessible via the **Kiosk** button in the top bar) with native layouts for both the **ELECROW 7" 1024×600 IPS HD Capacitive Touchscreen** (HDMI + USB HID touch, acrylic stand) and the **Official Raspberry Pi 7" 800×480** display.
+
+### Wiring (ELECROW 7" 1024×600 IPS HD)
+
+1. Connect the monitor **HDMI** port to your board (`HDMI0` Micro-HDMI on Raspberry Pi 4/5, or full-size HDMI on Raspberry Pi 3, Banana Pi, or Jetson Nano).
+2. Connect the monitor **Touch / Power Micro-USB** port to a USB port on your board for plug-and-play capacitive touch (`hid-multitouch`—no third-party touch drivers required).
+3. Flip the backlight power switch on the back of the panel to **ON**.
+
+### Configure Display Timing & Full-Screen Kiosk Autostart
+
+Run the included touchscreen setup helper as `root`:
+
+```bash
+# ELECROW 7" 1024x600 IPS HD (default profile — Raspberry Pi 5/4/3, Banana Pi, Jetson Nano)
+sudo multistarconsole-touchscreen --profile elecrow-7-1024x600
+
+# Optional: rotate 180° if mounted inverted on the acrylic stand for cable routing
+sudo multistarconsole-touchscreen --profile elecrow-7-1024x600 --rotate 180
+
+# Official Raspberry Pi 7" 800x480 DSI/HDMI display
+sudo multistarconsole-touchscreen --profile official-7-800x480
+
+# Reboot to apply HDMI timing and launch Kiosk Mode automatically
+sudo reboot
+```
+
+- On **Raspberry Pi 5 / 4 (KMS)**, the script configures `video=HDMI-A-1:1024x600M@60D` in `cmdline.txt`.
+- On **Raspberry Pi 3 (FKMS / legacy)**, it also writes `[all]` `hdmi_cvt 1024 600 60 6 0 0 0` and `max_usb_current=1` into `config.txt`.
+- On **Banana Pi / Jetson Nano**, plug-and-play EDID/KMS and USB HID multitouch are used directly with Chromium kiosk autostart at `https://127.0.0.1/kiosk`.
+- To switch display profiles inside the UI at any time, open **Kiosk → System → 7" Touchscreen Profile**. To remove kiosk autostart later, run `sudo multistarconsole-touchscreen --disable`.
 
 ---
 

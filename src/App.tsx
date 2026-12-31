@@ -6,6 +6,7 @@ import { CrossModeView } from './components/CrossModeView';
 import { DgidConfigView } from './components/DgidConfigView';
 import { FleetControlView } from './components/FleetControlView';
 import { FleetStatusPage } from './components/FleetStatusPage';
+import { KioskModeView } from './components/KioskModeView';
 import { LiveActivityView } from './components/LiveActivityView';
 import { LoginView, type AuthSessionResult } from './components/LoginView';
 import { NetworkView } from './components/NetworkView';
@@ -73,6 +74,33 @@ export default function App() {
     username: null,
     defaultUsername: 'admin',
   });
+
+  const [isKioskRoute, setIsKioskRoute] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.location.pathname.replace(/\/+$/, '') === '/kiosk';
+  });
+
+  useEffect(() => {
+    const syncPath = () => {
+      setIsKioskRoute(window.location.pathname.replace(/\/+$/, '') === '/kiosk');
+    };
+    window.addEventListener('popstate', syncPath);
+    return () => window.removeEventListener('popstate', syncPath);
+  }, []);
+
+  const handleLaunchKiosk = useCallback(() => {
+    if (window.location.pathname.replace(/\/+$/, '') !== '/kiosk') {
+      window.history.pushState({}, '', '/kiosk');
+    }
+    setIsKioskRoute(true);
+  }, []);
+
+  const handleExitKiosk = useCallback(() => {
+    if (window.location.pathname.replace(/\/+$/, '') === '/kiosk') {
+      window.history.pushState({}, '', '/');
+    }
+    setIsKioskRoute(false);
+  }, []);
 
   const [activeTab, setActiveTab] = useState<NavTab>(isStandaloneBeacon ? 'beacon' : 'live');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -636,6 +664,28 @@ export default function App() {
     return <FleetStatusPage standalone onNotify={pushToast} />;
   }
 
+  if (isKioskRoute) {
+    return (
+      <KioskModeView
+        entries={entries}
+        activeTransmission={activeTransmission}
+        status={status}
+        config={config}
+        connections={connections}
+        dgidEnabled={dgidEnabled}
+        dgidBusy={dgidBusy}
+        serviceBusy={serviceBusy}
+        streamState={streamState}
+        onConnectMode={handleConnectMode}
+        onDisconnectMode={handleDisconnectMode}
+        onToggleDgid={handleToggleDgid}
+        onServiceAction={handleServiceAction}
+        onExitKiosk={handleExitKiosk}
+        onNotify={pushToast}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen flex bg-[#090D14] text-[#E6EDF5]">
       <Sidebar
@@ -657,6 +707,7 @@ export default function App() {
         <TopBar
           activeTab={activeTab}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          onLaunchKiosk={handleLaunchKiosk}
           username={authState.username}
           envPasswordConfigured={authState.envPasswordConfigured}
           onLogout={() => void handleLogout()}

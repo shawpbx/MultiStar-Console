@@ -72,6 +72,7 @@ const ALLOWED_SYSTEMD_UNITS = new Set<string>([
   'ysf2p25.service',
   'ysf2nxdn.service',
   'dmr2nxdn.service',
+  'asterisk.service',
 ]);
 const DGID_TEMPLATE_UNIT_RE = /^multistar-ysf2(dmr|p25|nxdn)@[0-9]{2}\.service$/;
 
@@ -91,6 +92,11 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
     language: 'bash',
     relPath: 'scripts/setup-https.sh',
   },
+  'scripts/setup-touchscreen.sh': {
+    label: 'scripts/setup-touchscreen.sh',
+    language: 'bash',
+    relPath: 'scripts/setup-touchscreen.sh',
+  },
   'scripts/update-from-github.sh': {
     label: 'scripts/update-from-github.sh',
     language: 'bash',
@@ -105,6 +111,11 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
     label: 'systemd/multistarconsole-web.service',
     language: 'ini',
     relPath: 'systemd/multistarconsole-web.service',
+  },
+  'systemd/multistarconsole-kiosk.service': {
+    label: 'systemd/multistarconsole-kiosk.service',
+    language: 'ini',
+    relPath: 'systemd/multistarconsole-kiosk.service',
   },
   'systemd/multistarconsole-oled.service': {
     label: 'systemd/multistarconsole-oled.service',
@@ -908,6 +919,7 @@ const mockExtraServices: Record<string, boolean> = {
   'p25gateway.service': false,
   'nxdngateway.service': false,
   'multistarconsole-oled.service': true,
+  'asterisk.service': true,
 };
 
 async function querySystemdUnit(unit: string): Promise<{ running: boolean; state: string; rawStatus: string }> {
@@ -4446,6 +4458,13 @@ async function startServer() {
       category: 'core',
       description: 'Multi-mode digital voice modem host daemon',
       defaultBoot: true,
+    },
+    {
+      unit: 'asterisk.service',
+      name: 'AllStarLink (Asterisk)',
+      category: 'core',
+      description: 'AllStarLink / Asterisk VoIP radio node daemon (if installed)',
+      defaultBoot: false,
     },
     {
       unit: 'dmrgateway.service',

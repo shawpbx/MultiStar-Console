@@ -522,7 +522,7 @@ if systemctl list-unit-files dockstar-web.service >/dev/null 2>&1; then
   rm -rf /etc/systemd/system/dockstar-web.service.d
 fi
 
-for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service mmdvmhost.service dmrgateway.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
+for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service multistarconsole-kiosk.service mmdvmhost.service dmrgateway.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
   install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
 if [[ -f "${INSTALL_DIR}/scripts/multistarconsole-net.py" ]]; then
@@ -533,6 +533,9 @@ if [[ -f "${INSTALL_DIR}/scripts/hotspot-fallback.sh" ]]; then
 fi
 if [[ -f "${INSTALL_DIR}/scripts/multistarconsole-passwd.sh" ]]; then
   install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/multistarconsole-passwd.sh" /usr/local/sbin/multistarconsole-passwd
+fi
+if [[ -f "${INSTALL_DIR}/scripts/setup-touchscreen.sh" ]]; then
+  install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/setup-touchscreen.sh" /usr/local/sbin/multistarconsole-touchscreen
 fi
 
 # Grant dialout/tty/gpio/i2c supplementary groups to mmdvmhost.service & multistarconsole-web.service
@@ -568,6 +571,9 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /usr/bin/systemctl start mmdvmhost.service, \
   /usr/bin/systemctl stop mmdvmhost.service, \
   /usr/bin/systemctl restart mmdvmhost.service, \
+  /usr/bin/systemctl start asterisk.service, \
+  /usr/bin/systemctl stop asterisk.service, \
+  /usr/bin/systemctl restart asterisk.service, \
   /usr/bin/systemctl start multistarconsole-oled.service, \
   /usr/bin/systemctl stop multistarconsole-oled.service, \
   /usr/bin/systemctl restart multistarconsole-oled.service, \
@@ -607,6 +613,9 @@ Cmnd_Alias MULTISTARCONSOLE_SYSTEMCTL = \
   /bin/systemctl start mmdvmhost.service, \
   /bin/systemctl stop mmdvmhost.service, \
   /bin/systemctl restart mmdvmhost.service, \
+  /bin/systemctl start asterisk.service, \
+  /bin/systemctl stop asterisk.service, \
+  /bin/systemctl restart asterisk.service, \
   /bin/systemctl start multistarconsole-oled.service, \
   /bin/systemctl stop multistarconsole-oled.service, \
   /bin/systemctl restart multistarconsole-oled.service, \

@@ -287,7 +287,7 @@ PYEOF
   chmod 0660 /etc/mmdvmhost/*.ini /etc/mmdvmhost/multistar-ui.json 2>/dev/null || true
 fi
 
-for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service mmdvmhost.service dmrgateway.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
+for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service multistarconsole-kiosk.service mmdvmhost.service dmrgateway.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do
   if [[ -f "${INSTALL_DIR}/systemd/${unit}" ]]; then
     install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
   fi
@@ -303,6 +303,9 @@ if [[ -f "${INSTALL_DIR}/scripts/hotspot-fallback.sh" ]]; then
 fi
 if [[ -f "${INSTALL_DIR}/scripts/multistarconsole-passwd.sh" ]]; then
   install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/multistarconsole-passwd.sh" /usr/local/sbin/multistarconsole-passwd
+fi
+if [[ -f "${INSTALL_DIR}/scripts/setup-touchscreen.sh" ]]; then
+  install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/setup-touchscreen.sh" /usr/local/sbin/multistarconsole-touchscreen
 fi
 if ! dpkg -s dnsmasq-base >/dev/null 2>&1 || ! dpkg -s iptables >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq --no-install-recommends dnsmasq-base iptables iw || true

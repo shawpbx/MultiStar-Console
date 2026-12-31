@@ -1,0 +1,14 @@
+[Unit]
+Description=MultiStarConsole 7-Inch Touchscreen Kiosk Browser
+After=network-online.target multistarconsole-web.service nginx.service
+Wants=multistarconsole-web.service nginx.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/multistarconsole-kiosk
+ExecStart=/usr/local/bin/multistarconsole-kiosk-launch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

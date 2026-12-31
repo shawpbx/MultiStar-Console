@@ -108,6 +108,7 @@ ALLOWED_SYSTEMD_UNITS = {
     "ysf2p25.service",
     "ysf2nxdn.service",
     "dmr2nxdn.service",
+    "asterisk.service",
 }
 DGID_TEMPLATE_UNIT_RE = re.compile(r"^multistar-ysf2(dmr|p25|nxdn)@[0-9]{2}\.service$")
 
@@ -122,12 +123,14 @@ if MMDVM_SERVICE not in ALLOWED_SYSTEMD_UNITS:
 INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("install.sh", "bash", "install.sh"),
     ("scripts/setup-https.sh", "bash", "scripts/setup-https.sh"),
+    ("scripts/setup-touchscreen.sh", "bash", "scripts/setup-touchscreen.sh"),
     ("scripts/update-from-github.sh", "bash", "scripts/update-from-github.sh"),
     ("scripts/multistarconsole-net.py", "python", "scripts/multistarconsole-net.py"),
     ("scripts/hotspot-fallback.sh", "bash", "scripts/hotspot-fallback.sh"),
     ("systemd/multistarconsole-nginx.conf", "text", "systemd/multistarconsole-nginx.conf"),
     ("systemd/multistarconsole-web.service", "ini", "systemd/multistarconsole-web.service"),
     ("systemd/multistarconsole-hotspot-fallback.service", "ini", "systemd/multistarconsole-hotspot-fallback.service"),
+    ("systemd/multistarconsole-kiosk.service", "ini", "systemd/multistarconsole-kiosk.service"),
     ("systemd/multistarconsole-oled.service", "ini", "systemd/multistarconsole-oled.service"),
     ("systemd/mmdvmhost.service", "ini", "systemd/mmdvmhost.service"),
     ("systemd/dmrgateway.service", "ini", "systemd/dmrgateway.service"),
@@ -315,6 +318,7 @@ class RuntimeState:
             "p25gateway.service": False,
             "nxdngateway.service": False,
             "multistarconsole-oled.service": True,
+            "asterisk.service": True,
         }
         self.connection_updated_at: dict[str, Optional[str]] = {m: None for m in ALLOWED_DIGITAL_MODES}
 
@@ -3930,6 +3934,13 @@ MANAGED_SERVICE_CATALOG: list[dict] = [
         "category": "core",
         "description": "Multi-mode digital voice modem host daemon",
         "defaultBoot": True,
+    },
+    {
+        "unit": "asterisk.service",
+        "name": "AllStarLink (Asterisk)",
+        "category": "core",
+        "description": "AllStarLink / Asterisk VoIP radio node daemon (if installed)",
+        "defaultBoot": False,
     },
     {
         "unit": "dmrgateway.service",
