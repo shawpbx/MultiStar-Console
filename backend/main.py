@@ -426,6 +426,7 @@ class MmdvmConfigPayload(BaseModel):
     modem: ModemConfig = Field(default_factory=ModemConfig)
     oled: OledConfig = Field(default_factory=OledConfig)
     dmrNetwork: DmrNetworkConfig = Field(default_factory=DmrNetworkConfig)
+    lastHeardLimit: int = Field(20, ge=1, le=150)
 
     @field_validator("callsign")
     @classmethod
@@ -500,6 +501,41 @@ def _mask_ini_secrets(raw_text: str) -> str:
         else:
             masked_lines.append(line)
     return "\n".join(masked_lines) + ("\n" if raw_text.endswith("\n") else "")
+
+
+DEFAULT_LAST_HEARD_LIMIT = 20
+
+
+def _ui_prefs_path() -> Path:
+    return MMDVM_INI_PATH.parent / "multistar-ui.json"
+
+
+def _read_ui_prefs() -> dict:
+    prefs_path = _ui_prefs_path()
+    try:
+        if prefs_path.is_file():
+            data = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                raw_limit = data.get("lastHeardLimit", DEFAULT_LAST_HEARD_LIMIT)
+                if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and 1 <= raw_limit <= 150:
+                    return {"lastHeardLimit": raw_limit}
+    except Exception:
+        pass
+    return {"lastHeardLimit": DEFAULT_LAST_HEARD_LIMIT}
+
+
+def _write_ui_prefs(last_heard_limit: int) -> None:
+    prefs_path = _ui_prefs_path()
+    existing: dict = {}
+    try:
+        if prefs_path.is_file():
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+    except Exception:
+        existing = {}
+    existing["lastHeardLimit"] = max(1, min(150, int(last_heard_limit)))
+    prefs_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
 
 
 def read_config_dict() -> dict:
@@ -595,6 +631,7 @@ def read_config_dict() -> dict:
             "slot2": _get_bool(parser, "DMR Network", "Slot2", True),
             "hasPassword": bool(existing_pw),
         },
+        "lastHeardLimit": _read_ui_prefs()["lastHeardLimit"],
         "rawIni": _mask_ini_secrets(raw_text),
     }
 
@@ -720,6 +757,7 @@ def write_config_preserving_comments(payload: MmdvmConfigPayload) -> None:
 
     MMDVM_INI_PATH.write_text("\n".join(output) + "\n", encoding="utf-8")
     _sync_gateway_station_identity(payload)
+    _write_ui_prefs(payload.lastHeardLimit)
 
 
 def _patch_ini_file(

@@ -212,6 +212,13 @@ export function LiveActivityView({
     });
   }, [entries, modeFilter, query]);
 
+  const lastHeardLimit = Math.max(1, Math.min(150, config?.lastHeardLimit ?? 20));
+
+  const visibleEntries = useMemo(
+    () => filteredEntries.slice(0, lastHeardLimit),
+    [filteredEntries, lastHeardLimit],
+  );
+
   const metrics = useMemo(() => {
     const total = entries.length;
     const berValues = entries.map((e) => e.ber).filter((v): v is number => v !== null);
@@ -632,7 +639,7 @@ export function LiveActivityView({
         <div className="px-5 py-3.5 border-b border-[#1F2A3C] flex items-center justify-between gap-4">
           <h2 className="text-sm font-semibold text-slate-100">Last Heard Activity</h2>
           <span className="text-xs text-slate-400 font-mono tabular-nums">
-            Showing {filteredEntries.length} of {entries.length}
+            Showing {visibleEntries.length} of {filteredEntries.length} · Limit {lastHeardLimit}
           </span>
         </div>
 
@@ -680,7 +687,7 @@ export function LiveActivityView({
                     </td>
                   </tr>
                 ))
-              ) : filteredEntries.length === 0 ? (
+              ) : visibleEntries.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-14 px-6 text-center">
                     <p className="text-sm font-medium text-slate-300">
@@ -696,7 +703,7 @@ export function LiveActivityView({
                   </td>
                 </tr>
               ) : (
-                filteredEntries.map((row) => (
+                visibleEntries.map((row) => (
                   <tr
                     key={row.id}
                     className="h-10 hover:bg-[#161E2C] transition-colors duration-100"

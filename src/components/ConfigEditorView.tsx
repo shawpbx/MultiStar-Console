@@ -181,6 +181,7 @@ const MODEM_PRESETS: ModemPreset[] = [
 
 const BAUD_RATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800];
 const COMMON_PORTS = ['/dev/ttyACM0', '/dev/ttyACM1', '/dev/ttyAMA0', '/dev/serial0', '/dev/ttyUSB0', '/dev/ttyS0'];
+const LAST_HEARD_PRESETS = [5, 10, 20, 50, 100] as const;
 
 const OLED_TYPES: Array<{ value: number; label: string }> = [
   { value: 3, label: 'Type 3 — 0.96" OLED (SSD1306 128×64 I2C · Most Common)' },
@@ -652,6 +653,11 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
       setValidationError('BrandMeister Master address must be a valid hostname or IPv4 address.');
       return;
     }
+    const lastHeardLimit = Number(form.lastHeardLimit ?? 20);
+    if (!Number.isInteger(lastHeardLimit) || lastHeardLimit < 1 || lastHeardLimit > 150) {
+      setValidationError('Last Heard Activity rows must be a whole number between 1 and 150.');
+      return;
+    }
 
     setSaving(true);
     try {
@@ -861,6 +867,60 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                   Duplex
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Dashboard Display Preferences */}
+        <div className="p-6 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">Dashboard Display</h3>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Choose how many recent transmissions appear in <span className="text-slate-200">Last Heard Activity</span> on the Live Activity page (saved separately from MMDVM.ini).
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <div
+                role="group"
+                aria-label="Last Heard Activity row count presets"
+                className="inline-flex items-center gap-1 p-1 h-10 bg-[#0B1018] border border-[#243247] rounded-md"
+              >
+                {LAST_HEARD_PRESETS.map((count) => {
+                  const active = (form.lastHeardLimit ?? 20) === count;
+                  return (
+                    <button
+                      key={count}
+                      type="button"
+                      onClick={() => updateField('lastHeardLimit', count)}
+                      className={`px-3 h-8 font-mono text-xs font-medium rounded tabular-nums transition-colors ${
+                        active
+                          ? 'bg-[#1D283A] text-cyan-300'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {count}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs text-slate-400">
+                <span>Custom</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={150}
+                  value={form.lastHeardLimit ?? 20}
+                  onChange={(e) => {
+                    const parsed = Number.parseInt(e.target.value, 10);
+                    updateField('lastHeardLimit', Number.isFinite(parsed) ? parsed : 1);
+                  }}
+                  aria-label="Custom Last Heard Activity row count"
+                  className="w-20 h-10 px-3 font-mono text-sm text-center tabular-nums bg-[#0B1018] border border-[#243247] rounded-md text-slate-100 focus:outline-none focus:border-cyan-500"
+                />
+              </label>
             </div>
           </div>
         </div>

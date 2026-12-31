@@ -238,6 +238,7 @@ export interface MmdvmConfig {
   modem: ModemConfig;
   oled: OledConfig;
   dmrNetwork: DmrNetworkConfig;
+  lastHeardLimit: number;
   rawIni: string;
 }
 

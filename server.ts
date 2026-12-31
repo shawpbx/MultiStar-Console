@@ -446,6 +446,8 @@ function readConfigFromDisk() {
     dmrIdSuffix = rawIdStr.slice(-2);
   }
 
+  const uiPrefs = readUiPrefs();
+
   return {
     iniPath: MMDVM_INI_PATH,
     callsign: s['General']?.['Callsign'] || 'N0CALL',
@@ -510,8 +512,48 @@ function readConfigFromDisk() {
       slot2: getBool('DMR Network', 'Slot2', true),
       hasPassword: existingPw.length > 0,
     },
+    lastHeardLimit: uiPrefs.lastHeardLimit,
     rawIni: maskIniSecrets(rawIni),
   };
+}
+
+const DEFAULT_LAST_HEARD_LIMIT = 20;
+
+function getUiPrefsPath(): string {
+  return path.join(path.dirname(MMDVM_INI_PATH), 'multistar-ui.json');
+}
+
+function readUiPrefs(): { lastHeardLimit: number } {
+  try {
+    const prefsPath = getUiPrefsPath();
+    if (fs.existsSync(prefsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(prefsPath, 'utf-8')) as Record<string, unknown>;
+      const rawLimit = Number(parsed?.lastHeardLimit);
+      if (Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 150) {
+        return { lastHeardLimit: rawLimit };
+      }
+    }
+  } catch {
+    // Fall back to defaults on unreadable preferences file
+  }
+  return { lastHeardLimit: DEFAULT_LAST_HEARD_LIMIT };
+}
+
+function writeUiPrefs(prefs: { lastHeardLimit: number }): void {
+  const prefsPath = getUiPrefsPath();
+  let existing: Record<string, unknown> = {};
+  try {
+    if (fs.existsSync(prefsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(prefsPath, 'utf-8'));
+      if (parsed && typeof parsed === 'object') {
+        existing = parsed as Record<string, unknown>;
+      }
+    }
+  } catch {
+    existing = {};
+  }
+  const merged = { ...existing, lastHeardLimit: prefs.lastHeardLimit };
+  fs.writeFileSync(prefsPath, JSON.stringify(merged, null, 2) + '\n', 'utf-8');
 }
 
 function sanitizeIniString(value: unknown, maxLen: number): string {
@@ -560,6 +602,11 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
   const power = Math.max(0, Math.min(100, Math.round(Number(body.power ?? 1))));
   const height = Math.max(-500, Math.min(10000, Math.round(Number(body.height ?? 0))));
   const dmrColorCode = Math.max(0, Math.min(15, Math.round(Number(body.dmrColorCode ?? 1))));
+  const rawLastHeardLimit = body.lastHeardLimit !== undefined ? Number(body.lastHeardLimit) : readUiPrefs().lastHeardLimit;
+  if (!Number.isInteger(rawLastHeardLimit) || rawLastHeardLimit < 1 || rawLastHeardLimit > 150) {
+    throw new Error('Last Heard Activity count must be an integer between 1 and 150.');
+  }
+  const lastHeardLimit = rawLastHeardLimit;
   const duplex = Boolean(body.duplex);
   const location = sanitizeIniString(body.location, 64);
   const description = sanitizeIniString(body.description, 80);
@@ -801,6 +848,8 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
       'DMR Network 1': dmrgwNet1,
     });
   }
+
+  writeUiPrefs({ lastHeardLimit });
 }
 
 // ---------------------------------------------------------------------------
