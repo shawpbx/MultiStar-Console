@@ -401,6 +401,65 @@ function maskIniSecrets(rawText: string): string {
     .join('\n');
 }
 
+const DEFAULT_LAST_HEARD_LIMIT = 20;
+
+function getUiPrefsPaths(): string[] {
+  const primary = path.join(path.dirname(MMDVM_INI_PATH), 'multistar-ui.json');
+  const fallback = path.join(ROOT_DIR, 'config', 'multistar-ui.json');
+  return path.resolve(primary) === path.resolve(fallback) ? [primary] : [primary, fallback];
+}
+
+function readUiPrefs(): { lastHeardLimit: number } {
+  let bestLimit: number | null = null;
+  let bestMtime = -1;
+  for (const prefsPath of getUiPrefsPaths()) {
+    try {
+      if (!fs.existsSync(prefsPath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(prefsPath, 'utf-8')) as Record<string, unknown>;
+      const rawLimit = Number(parsed?.lastHeardLimit);
+      if (Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 150) {
+        const mtime = fs.statSync(prefsPath).mtimeMs;
+        if (mtime >= bestMtime) {
+          bestMtime = mtime;
+          bestLimit = rawLimit;
+        }
+      }
+    } catch {
+      // Try next candidate path
+    }
+  }
+  return { lastHeardLimit: bestLimit ?? DEFAULT_LAST_HEARD_LIMIT };
+}
+
+function writeUiPrefs(prefs: { lastHeardLimit: number }): void {
+  const clamped = Math.max(1, Math.min(150, Math.round(prefs.lastHeardLimit)));
+  let lastError: unknown = null;
+  for (const prefsPath of getUiPrefsPaths()) {
+    let existing: Record<string, unknown> = {};
+    try {
+      if (fs.existsSync(prefsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(prefsPath, 'utf-8'));
+        if (parsed && typeof parsed === 'object') {
+          existing = parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      existing = {};
+    }
+    const merged = { ...existing, lastHeardLimit: clamped };
+    try {
+      fs.mkdirSync(path.dirname(prefsPath), { recursive: true });
+      fs.writeFileSync(prefsPath, JSON.stringify(merged, null, 2) + '\n', 'utf-8');
+      return;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  if (lastError) {
+    throw lastError;
+  }
+}
+
 function readConfigFromDisk() {
   if (!fs.existsSync(MMDVM_INI_PATH)) {
     throw new Error(`MMDVM.ini not found at ${MMDVM_INI_PATH}`);
@@ -517,44 +576,7 @@ function readConfigFromDisk() {
   };
 }
 
-const DEFAULT_LAST_HEARD_LIMIT = 20;
 
-function getUiPrefsPath(): string {
-  return path.join(path.dirname(MMDVM_INI_PATH), 'multistar-ui.json');
-}
-
-function readUiPrefs(): { lastHeardLimit: number } {
-  try {
-    const prefsPath = getUiPrefsPath();
-    if (fs.existsSync(prefsPath)) {
-      const parsed = JSON.parse(fs.readFileSync(prefsPath, 'utf-8')) as Record<string, unknown>;
-      const rawLimit = Number(parsed?.lastHeardLimit);
-      if (Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 150) {
-        return { lastHeardLimit: rawLimit };
-      }
-    }
-  } catch {
-    // Fall back to defaults on unreadable preferences file
-  }
-  return { lastHeardLimit: DEFAULT_LAST_HEARD_LIMIT };
-}
-
-function writeUiPrefs(prefs: { lastHeardLimit: number }): void {
-  const prefsPath = getUiPrefsPath();
-  let existing: Record<string, unknown> = {};
-  try {
-    if (fs.existsSync(prefsPath)) {
-      const parsed = JSON.parse(fs.readFileSync(prefsPath, 'utf-8'));
-      if (parsed && typeof parsed === 'object') {
-        existing = parsed as Record<string, unknown>;
-      }
-    }
-  } catch {
-    existing = {};
-  }
-  const merged = { ...existing, lastHeardLimit: prefs.lastHeardLimit };
-  fs.writeFileSync(prefsPath, JSON.stringify(merged, null, 2) + '\n', 'utf-8');
-}
 
 function sanitizeIniString(value: unknown, maxLen: number): string {
   return String(value ?? '')
@@ -801,13 +823,21 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
   for (const ysfFile of ['YSFGateway.ini', 'DGIdGateway.ini']) {
     const targetPath = path.join(cfgDir, ysfFile);
     if (fs.existsSync(targetPath)) {
-      patchIniFilePreservingComments(targetPath, ysfIdentityPatch);
+      try {
+        patchIniFilePreservingComments(targetPath, ysfIdentityPatch);
+      } catch {
+        // Ignore read-only secondary gateway INI
+      }
     }
   }
   for (const gwFile of ['P25Gateway.ini', 'NXDNGateway.ini']) {
     const gwPath = path.join(cfgDir, gwFile);
     if (fs.existsSync(gwPath)) {
-      patchIniFilePreservingComments(gwPath, { General: { Callsign: callsign } });
+      try {
+        patchIniFilePreservingComments(gwPath, { General: { Callsign: callsign } });
+      } catch {
+        // Ignore read-only secondary gateway INI
+      }
     }
   }
   const dmrgwPath = path.join(cfgDir, 'DMRGateway.ini');
@@ -822,31 +852,35 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
     } else if (incomingPassword.length > 0) {
       dmrgwNet1.Password = incomingPassword;
     }
-    patchIniFilePreservingComments(dmrgwPath, {
-      General: {
-        Id: effectiveDmrId,
-        RptAddress: '127.0.0.1',
-        RptPort: String(localPort),
-        LocalAddress: '127.0.0.1',
-        LocalPort: '62031',
-      },
-      Info: {
-        Callsign: callsign,
-        RXFrequency: String(rxFrequency),
-        TXFrequency: String(txFrequency),
-        Power: String(power),
-        ColorCode: String(dmrColorCode),
-        Duplex: duplex ? '1' : '0',
-        Slot1: dmrNetRaw.slot1 === false ? '0' : '1',
-        Slot2: dmrNetRaw.slot2 === false ? '0' : '1',
-        Latitude: latitude.toFixed(4),
-        Longitude: longitude.toFixed(4),
-        Height: String(height),
-        Location: location,
-        Description: description,
-      },
-      'DMR Network 1': dmrgwNet1,
-    });
+    try {
+      patchIniFilePreservingComments(dmrgwPath, {
+        General: {
+          Id: effectiveDmrId,
+          RptAddress: '127.0.0.1',
+          RptPort: String(localPort),
+          LocalAddress: '127.0.0.1',
+          LocalPort: '62031',
+        },
+        Info: {
+          Callsign: callsign,
+          RXFrequency: String(rxFrequency),
+          TXFrequency: String(txFrequency),
+          Power: String(power),
+          ColorCode: String(dmrColorCode),
+          Duplex: duplex ? '1' : '0',
+          Slot1: dmrNetRaw.slot1 === false ? '0' : '1',
+          Slot2: dmrNetRaw.slot2 === false ? '0' : '1',
+          Latitude: latitude.toFixed(4),
+          Longitude: longitude.toFixed(4),
+          Height: String(height),
+          Location: location,
+          Description: description,
+        },
+        'DMR Network 1': dmrgwNet1,
+      });
+    } catch {
+      // Ignore read-only secondary gateway INI
+    }
   }
 
   writeUiPrefs({ lastHeardLimit });

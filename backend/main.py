@@ -223,7 +223,15 @@ async def _require_api_auth(request: Request, call_next):
         session = auth_manager.verify_bearer(request.headers.get("authorization"))
         if session is None:
             return JSONResponse({"detail": "Authentication required."}, status_code=401)
-    return await call_next(request)
+    try:
+        return await call_next(request)
+    except Exception as exc:
+        if path.startswith("/api/"):
+            return JSONResponse(
+                {"detail": f"Internal server error: {exc}"},
+                status_code=500,
+            )
+        raise
 
 
 @app.get("/api/auth/status")
@@ -506,36 +514,61 @@ def _mask_ini_secrets(raw_text: str) -> str:
 DEFAULT_LAST_HEARD_LIMIT = 20
 
 
-def _ui_prefs_path() -> Path:
-    return MMDVM_INI_PATH.parent / "multistar-ui.json"
+def _ui_prefs_paths() -> list[Path]:
+    primary = MMDVM_INI_PATH.parent / "multistar-ui.json"
+    fallback = PROJECT_ROOT / "config" / "multistar-ui.json"
+    paths: list[Path] = [primary]
+    if fallback.resolve() != primary.resolve():
+        paths.append(fallback)
+    return paths
 
 
 def _read_ui_prefs() -> dict:
-    prefs_path = _ui_prefs_path()
-    try:
-        if prefs_path.is_file():
+    best_limit: Optional[int] = None
+    best_mtime: float = -1.0
+    for prefs_path in _ui_prefs_paths():
+        try:
+            if not prefs_path.is_file():
+                continue
             data = json.loads(prefs_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 raw_limit = data.get("lastHeardLimit", DEFAULT_LAST_HEARD_LIMIT)
                 if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and 1 <= raw_limit <= 150:
-                    return {"lastHeardLimit": raw_limit}
-    except Exception:
-        pass
-    return {"lastHeardLimit": DEFAULT_LAST_HEARD_LIMIT}
+                    mtime = prefs_path.stat().st_mtime
+                    if mtime >= best_mtime:
+                        best_mtime = mtime
+                        best_limit = raw_limit
+        except Exception:
+            continue
+    return {"lastHeardLimit": best_limit if best_limit is not None else DEFAULT_LAST_HEARD_LIMIT}
 
 
 def _write_ui_prefs(last_heard_limit: int) -> None:
-    prefs_path = _ui_prefs_path()
-    existing: dict = {}
-    try:
-        if prefs_path.is_file():
-            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-    except Exception:
-        existing = {}
-    existing["lastHeardLimit"] = max(1, min(150, int(last_heard_limit)))
-    prefs_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    clamped = max(1, min(150, int(last_heard_limit)))
+    last_error: Optional[OSError] = None
+    for prefs_path in _ui_prefs_paths():
+        existing: dict = {}
+        try:
+            if prefs_path.is_file():
+                loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+        except Exception:
+            existing = {}
+        existing["lastHeardLimit"] = clamped
+        try:
+            prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            prefs_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+            try:
+                os.chmod(prefs_path, 0o660)
+            except OSError:
+                pass
+            return
+        except OSError as exc:
+            last_error = exc
+            continue
+    if last_error is not None:
+        raise last_error
 
 
 def read_config_dict() -> dict:
@@ -837,10 +870,16 @@ def _sync_gateway_station_identity(payload: MmdvmConfigPayload) -> None:
             "Description": payload.description,
         },
     }
-    _patch_ini_file(cfg_dir / "YSFGateway.ini", ysf_identity)
-    _patch_ini_file(cfg_dir / "DGIdGateway.ini", ysf_identity)
-    _patch_ini_file(cfg_dir / "P25Gateway.ini", {"General": {"Callsign": payload.callsign}})
-    _patch_ini_file(cfg_dir / "NXDNGateway.ini", {"General": {"Callsign": payload.callsign}})
+    for ini_target, patch_data in (
+        (cfg_dir / "YSFGateway.ini", ysf_identity),
+        (cfg_dir / "DGIdGateway.ini", ysf_identity),
+        (cfg_dir / "P25Gateway.ini", {"General": {"Callsign": payload.callsign}}),
+        (cfg_dir / "NXDNGateway.ini", {"General": {"Callsign": payload.callsign}}),
+    ):
+        try:
+            _patch_ini_file(ini_target, patch_data)
+        except OSError:
+            pass
 
     dmrgw_ini = cfg_dir / "DMRGateway.ini"
     if dmrgw_ini.is_file():
@@ -853,35 +892,38 @@ def _sync_gateway_station_identity(payload: MmdvmConfigPayload) -> None:
             dmrgw_net1["Password"] = ""
         elif payload.dmrNetwork.password:
             dmrgw_net1["Password"] = payload.dmrNetwork.password
-        _patch_ini_file(
-            dmrgw_ini,
-            {
-                "General": {
-                    "Id": effective_dmr_id,
-                    "RptAddress": "127.0.0.1",
-                    "RptPort": str(payload.dmrNetwork.localPort),
-                    "LocalAddress": "127.0.0.1",
-                    "LocalPort": "62031",
+        try:
+            _patch_ini_file(
+                dmrgw_ini,
+                {
+                    "General": {
+                        "Id": effective_dmr_id,
+                        "RptAddress": "127.0.0.1",
+                        "RptPort": str(payload.dmrNetwork.localPort),
+                        "LocalAddress": "127.0.0.1",
+                        "LocalPort": "62031",
+                    },
+                    "Info": {
+                        "Callsign": payload.callsign,
+                        "RXFrequency": str(payload.rxFrequency),
+                        "TXFrequency": str(payload.txFrequency),
+                        "Power": str(payload.power),
+                        "ColorCode": str(payload.dmrColorCode),
+                        "Duplex": "1" if payload.duplex else "0",
+                        "Slot1": "1" if payload.dmrNetwork.slot1 else "0",
+                        "Slot2": "1" if payload.dmrNetwork.slot2 else "0",
+                        "Latitude": f"{payload.latitude:.4f}",
+                        "Longitude": f"{payload.longitude:.4f}",
+                        "Height": str(payload.height),
+                        "Location": payload.location,
+                        "Description": payload.description,
+                    },
+                    "DMR Network 1": dmrgw_net1,
                 },
-                "Info": {
-                    "Callsign": payload.callsign,
-                    "RXFrequency": str(payload.rxFrequency),
-                    "TXFrequency": str(payload.txFrequency),
-                    "Power": str(payload.power),
-                    "ColorCode": str(payload.dmrColorCode),
-                    "Duplex": "1" if payload.duplex else "0",
-                    "Slot1": "1" if payload.dmrNetwork.slot1 else "0",
-                    "Slot2": "1" if payload.dmrNetwork.slot2 else "0",
-                    "Latitude": f"{payload.latitude:.4f}",
-                    "Longitude": f"{payload.longitude:.4f}",
-                    "Height": str(payload.height),
-                    "Location": payload.location,
-                    "Description": payload.description,
-                },
-                "DMR Network 1": dmrgw_net1,
-            },
-        )
-        _restart_unit_if_available("dmrgateway.service")
+            )
+            _restart_unit_if_available("dmrgateway.service")
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1211,7 +1253,15 @@ async def api_get_config():
 
 @app.put("/api/config")
 async def api_update_config(payload: MmdvmConfigPayload):
-    write_config_preserving_comments(payload)
+    try:
+        write_config_preserving_comments(payload)
+    except HTTPException:
+        raise
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Unable to write configuration file: {exc}",
+        ) from exc
     if not MOCK_MODE:
         try:
             _run_systemctl_control("restart", "multistarconsole-oled.service")
@@ -2025,7 +2075,7 @@ def _restart_unit_if_available(unit: str) -> None:
         return
     try:
         _run_systemctl_control("restart", unit)
-    except (FileNotFoundError, HTTPException):
+    except (FileNotFoundError, HTTPException, OSError, subprocess.SubprocessError):
         pass
 
 

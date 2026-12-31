@@ -281,8 +281,10 @@ if mmdvm_path.is_file():
             }
             patch_ini(dmrgw_path, gw_updates)
 PYEOF
-  chown mmdvm:mmdvm /etc/mmdvmhost/MMDVM.ini /etc/mmdvmhost/DMRGateway.ini 2>/dev/null || true
-  chmod 0660 /etc/mmdvmhost/MMDVM.ini /etc/mmdvmhost/DMRGateway.ini 2>/dev/null || true
+  chown mmdvm:mmdvm /etc/mmdvmhost 2>/dev/null || true
+  chmod 2770 /etc/mmdvmhost 2>/dev/null || true
+  chown mmdvm:mmdvm /etc/mmdvmhost/*.ini /etc/mmdvmhost/multistar-ui.json 2>/dev/null || true
+  chmod 0660 /etc/mmdvmhost/*.ini /etc/mmdvmhost/multistar-ui.json 2>/dev/null || true
 fi
 
 for unit in multistarconsole-web.service multistarconsole-oled.service multistarconsole-hotspot-fallback.service mmdvmhost.service dmrgateway.service ysfgateway.service ysfparrot.service dgidgateway.service p25gateway.service nxdngateway.service multistar-ysf2dmr@.service multistar-ysf2p25@.service multistar-ysf2nxdn@.service; do

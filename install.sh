@@ -424,7 +424,7 @@ fi
 # 6. Seed Clean Default Configuration & Lookup Files
 # ---------------------------------------------------------------------------
 log "Installing clean default configs into ${CONFIG_DIR} and log dir ${LOG_DIR}..."
-install -d -m 0770 -o mmdvm -g mmdvm "${CONFIG_DIR}"
+install -d -m 2770 -o mmdvm -g mmdvm "${CONFIG_DIR}"
 install -d -m 2770 -o mmdvm -g mmdvm "${CONFIG_DIR}/dgid"
 install -d -m 0775 -o mmdvm -g mmdvm "${LOG_DIR}"
 install -d -m 0755 /usr/local/share/p25gateway/Audio /usr/local/share/nxdngateway/Audio /usr/local/share/dmrgateway/Audio

@@ -419,6 +419,29 @@ export default function App() {
     }
   };
 
+  const parseJsonResponse = async (res: Response, fallbackError: string) => {
+    const rawText = await res.text();
+    let data: Record<string, unknown> = {};
+    if (rawText) {
+      try {
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed === 'object') {
+          data = parsed as Record<string, unknown>;
+        }
+      } catch {
+        if (!res.ok) {
+          throw new Error(`${fallbackError} (${res.status}: ${rawText.slice(0, 160).trim() || res.statusText})`);
+        }
+        throw new Error(`${fallbackError}: server returned a non-JSON response.`);
+      }
+    }
+    if (!res.ok) {
+      const detail = typeof data.detail === 'string' && data.detail.trim() ? data.detail : fallbackError;
+      throw new Error(detail);
+    }
+    return data;
+  };
+
   const handleSaveConfig = async (
     payload: MmdvmConfigSavePayload,
     restartAfter: boolean,
@@ -428,12 +451,9 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.detail || 'Unable to write MMDVM.ini');
-    }
+    const data = await parseJsonResponse(res, 'Unable to write MMDVM.ini');
     if (data.config) {
-      setConfig(data.config);
+      setConfig(data.config as MmdvmConfig);
     }
     void fetchConnections();
     if (restartAfter) {
@@ -449,12 +469,9 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.detail || 'Unable to write CrossMode.ini');
-    }
+    const data = await parseJsonResponse(res, 'Unable to write CrossMode.ini');
     if (data.crossmode) {
-      setCrossmode(data.crossmode);
+      setCrossmode(data.crossmode as CrossModeConfig);
     }
     pushToast(
       'success',
