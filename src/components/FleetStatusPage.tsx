@@ -22,6 +22,7 @@ import type {
   NodeBeacon,
   SimulatePeerPayload,
 } from '../../beacon/types';
+import { streamSseWithAuth } from '../lib/authFetch';
 
 interface FleetStatusPageProps {
   onNotify?: (tone: 'success' | 'error', text: string) => void;
@@ -175,47 +176,54 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
     return () => window.clearInterval(t);
   }, []);
 
-  // Real-time Server-Sent Events connection to /api/fleet/stream
+  // Real-time Server-Sent Events connection to /api/fleet/stream (authenticated Bearer stream)
   useEffect(() => {
-    let source: EventSource | null = null;
+    let controller: AbortController | null = null;
     let reconnectTimer: number | null = null;
     let unmounted = false;
 
     const connect = () => {
       if (unmounted) return;
+      controller = new AbortController();
       setStreamState((prev) => (prev === 'connected' ? 'connected' : 'connecting'));
-      source = new EventSource('/api/fleet/stream');
 
-      source.onopen = () => {
-        if (unmounted) return;
-        setStreamState('connected');
-        setLoadError(null);
-      };
-
-      source.onmessage = (event) => {
-        if (unmounted) return;
-        try {
-          const data: FleetBeaconSnapshot = JSON.parse(event.data);
-          setSnapshot(data);
-          setLoadError(null);
-        } catch {
-          // Ignore malformed SSE frame
-        }
-      };
-
-      source.onerror = () => {
+      void streamSseWithAuth(
+        '/api/fleet/stream',
+        {
+          onOpen: () => {
+            if (unmounted) return;
+            setStreamState('connected');
+            setLoadError(null);
+          },
+          onMessage: (raw) => {
+            if (unmounted) return;
+            try {
+              const data: FleetBeaconSnapshot = JSON.parse(raw);
+              setSnapshot(data);
+              setLoadError(null);
+            } catch {
+              // Ignore malformed SSE frame
+            }
+          },
+          onError: (statusCode) => {
+            if (unmounted || statusCode === 401) return;
+            setStreamState('reconnecting');
+            reconnectTimer = window.setTimeout(connect, 2500);
+          },
+        },
+        controller.signal,
+      ).catch(() => {
         if (unmounted) return;
         setStreamState('reconnecting');
-        source?.close();
         reconnectTimer = window.setTimeout(connect, 2500);
-      };
+      });
     };
 
     connect();
 
     return () => {
       unmounted = true;
-      source?.close();
+      controller?.abort();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
     };
   }, []);
@@ -1211,7 +1219,7 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
                       type="url"
                       value={ovWebUiUrl}
                       onChange={(e) => setOvWebUiUrl(e.target.value)}
-                      placeholder="http://192.168.1.40:8000"
+                      placeholder="https://192.168.1.40"
                       className="w-full h-9 px-3 font-mono text-xs bg-[#090D14] border border-[#243247] rounded-md text-slate-100 focus:outline-none focus:border-cyan-500"
                     />
                   </label>

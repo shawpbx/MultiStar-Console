@@ -44,7 +44,7 @@ sudo bash install.sh
 5. Compiles native `g4klx` binaries from source (`MMDVMHost` with `ArduiPi_OLED` when available on Raspberry Pi, `YSFGateway`, `P25Gateway`, and `NXDNGateway`) into `/usr/local/bin/`.
 6. Builds the Vite frontend and installs the FastAPI backend into `/opt/multistarconsole`.
 7. Installs default INI files into `/etc/mmdvmhost` (preserving existing configs on re-runs) and enables `systemd` services:
-   - `multistarconsole-web.service` (Web UI & API on port **8000**)
+   - `multistarconsole-web.service` + `nginx.service` (HTTPS Web UI & API on port **443**; HTTP redirects to HTTPS)
    - `mmdvmhost.service`
    - `ysfgateway.service`, `p25gateway.service`, `nxdngateway.service`
 
@@ -62,7 +62,7 @@ sudo reboot
 
 1. Open the dashboard in your browser:
    ```
-   http://<your-host-ip>:8000
+   https://<your-host-ip>
    ```
 2. Go to **Setup → Configuration**.
 3. Enter your **Callsign**, **DMR ID**, and **RX/TX Frequencies**.

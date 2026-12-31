@@ -88,7 +88,7 @@ export function FleetPairingPanel({
     setPollIntervalSec(fleet.agent.pollIntervalSec);
   }, [fleet.agent.controllerUrl, fleet.agent.agentName, fleet.agent.pollIntervalSec]);
 
-  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://<controller-ip>:8000';
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://<controller-ip>';
 
   const copyText = async (key: string, value: string) => {
     try {
@@ -407,7 +407,7 @@ export function FleetPairingPanel({
                   required
                   value={controllerUrl}
                   onChange={(e) => setControllerUrl(e.target.value)}
-                  placeholder="http://192.168.1.50:8000 or https://hub.example.org"
+                  placeholder="https://192.168.1.50 or https://hub.example.org"
                   className="w-full px-3 py-2 text-sm font-mono bg-[#090D14] border border-[#243247] rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
                 />
               </div>

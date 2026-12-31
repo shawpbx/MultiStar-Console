@@ -8,6 +8,7 @@ import dotenv from 'dotenv';
 import express, { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { BeaconDaemon } from './beacon/beaconDaemon';
+import { AuthHttpError, ExpressAuthManager } from './backend/auth';
 import { ExpressNetworkManager } from './backend/networkManager';
 import {
   ALLOWED_DGID_TYPES,
@@ -85,10 +86,20 @@ if (!ALLOWED_SYSTEMD_UNITS.has(MMDVM_SERVICE)) {
 // Strict allowlist for inspectable installer, systemd, config & backend files in the UI
 const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPath: string }> = {
   'install.sh': { label: 'install.sh', language: 'bash', relPath: 'install.sh' },
+  'scripts/setup-https.sh': {
+    label: 'scripts/setup-https.sh',
+    language: 'bash',
+    relPath: 'scripts/setup-https.sh',
+  },
   'scripts/update-from-github.sh': {
     label: 'scripts/update-from-github.sh',
     language: 'bash',
     relPath: 'scripts/update-from-github.sh',
+  },
+  'systemd/multistarconsole-nginx.conf': {
+    label: 'systemd/multistarconsole-nginx.conf',
+    language: 'text',
+    relPath: 'systemd/multistarconsole-nginx.conf',
   },
   'systemd/multistarconsole-web.service': {
     label: 'systemd/multistarconsole-web.service',
@@ -2158,7 +2169,97 @@ async function runAgentPushPullCycle(): Promise<{ ok: boolean; error?: string; p
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '256kb' }));
+
+  const authFilePath = path.resolve(
+    ROOT_DIR,
+    process.env.MULTISTAR_AUTH_FILE || path.join(path.dirname(MMDVM_INI_PATH), '.multistar-auth.json'),
+  );
+  const authManager = new ExpressAuthManager(authFilePath);
+
+  const isHttpsRequest = (req: Request): boolean => {
+    const fwd = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return fwd === 'https' || req.secure || req.protocol === 'https';
+  };
+
+  const getClientIp = (req: Request): string => {
+    const fwd = String(req.headers['x-forwarded-for'] || '')
+      .split(',')[0]
+      .trim();
+    return fwd || req.ip || req.socket.remoteAddress || 'unknown';
+  };
+
+  const PUBLIC_API_PATHS = new Set<string>([
+    '/api/auth/status',
+    '/api/auth/setup',
+    '/api/auth/login',
+    '/api/auth/logout',
+    '/api/fleet/push-pull',
+  ]);
+
+  app.get('/api/auth/status', (req: Request, res: Response) => {
+    res.json(authManager.getStatus(req.headers.authorization, isHttpsRequest(req)));
+  });
+
+  app.post('/api/auth/setup', (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      res.json(authManager.setupAdmin(body.username ?? 'admin', body.password ?? ''));
+    } catch (err) {
+      const status = err instanceof AuthHttpError ? err.statusCode : 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Unable to create admin account.' });
+    }
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      res.json(authManager.login(body.username ?? '', body.password ?? '', getClientIp(req)));
+    } catch (err) {
+      const status = err instanceof AuthHttpError ? err.statusCode : 401;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Invalid username or password.' });
+    }
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    res.json(authManager.logout(req.headers.authorization));
+  });
+
+  app.post('/api/auth/change-password', (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      res.json(
+        authManager.changePassword(
+          req.headers.authorization,
+          body.currentPassword ?? '',
+          body.newPassword ?? '',
+          body.username,
+        ),
+      );
+    } catch (err) {
+      const status = err instanceof AuthHttpError ? err.statusCode : 400;
+      res.status(status).json({ detail: err instanceof Error ? err.message : 'Unable to update credentials.' });
+    }
+  });
+
+  // Protect all remaining /api/* routes with server-verified Bearer token sessions
+  app.use('/api', (req: Request, res: Response, next) => {
+    const fullPath = `/api${req.path}`;
+    if (req.method === 'OPTIONS' || PUBLIC_API_PATHS.has(fullPath)) {
+      next();
+      return;
+    }
+    const session = authManager.verifyBearer(req.headers.authorization);
+    if (!session) {
+      res.status(401).json({ detail: 'Authentication required.' });
+      return;
+    }
+    next();
+  });
 
   // 0. UDP Multicast Ham Radio Discovery Beacon & Local Fleet Status API (/api/fleet/stream, /api/fleet/nodes, etc.)
   const beaconDaemon = new BeaconDaemon({

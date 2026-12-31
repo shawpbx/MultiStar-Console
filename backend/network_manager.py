@@ -901,7 +901,7 @@ class NetworkManagerService:
                     p["active"] = False
                 return {
                     "ok": True,
-                    "message": f"Wi-Fi Hotspot '{ssid}' started on wlan0 (http://{cidr.split('/')[0]}:8000) [Mock Mode].",
+                    "message": f"Wi-Fi Hotspot '{ssid}' started on wlan0 (https://{cidr.split('/')[0]}) [Mock Mode].",
                 }
             return {"ok": True, "message": f"Saved Wi-Fi Hotspot settings for '{ssid}' (Mock Mode)."}
 
@@ -1147,7 +1147,7 @@ class NetworkManagerService:
                 )
                 return {
                     "ok": True,
-                    "message": f"Direct eth0 setup mode active (http://{cidr.split('/')[0]}:8000). Plug in via eth0 to configure Wi-Fi client (Mock Mode).",
+                    "message": f"Direct eth0 setup mode active (https://{cidr.split('/')[0]}). Plug in via eth0 to configure Wi-Fi client (Mock Mode).",
                 }
 
             return {

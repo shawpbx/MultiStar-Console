@@ -578,6 +578,184 @@ export function LiveActivityView({
         </div>
       </section>
 
+      {/* Filter & Search Toolbar */}
+      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+        <div className="flex items-center gap-1 p-1 bg-[#111722] border border-[#1F2A3C] rounded-lg overflow-x-auto">
+          {MODE_FILTERS.map((item) => {
+            const active = modeFilter === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setModeFilter(item.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                  active
+                    ? 'bg-[#1D283A] text-cyan-300'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="relative w-full md:w-72">
+          <Search
+            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-500"
+            aria-hidden="true"
+          />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter callsign, DMR ID, or TG..."
+            aria-label="Filter transmissions"
+            className="w-full h-9 pl-9 pr-3 text-sm bg-[#111722] border border-[#1F2A3C] rounded-lg text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 transition-colors"
+          />
+        </div>
+      </div>
+
+      {/* Error banner */}
+      {error && (
+        <div
+          role="alert"
+          className="px-4 py-3 text-sm text-rose-300 bg-rose-950/30 border border-rose-500/30 rounded-lg"
+        >
+          {error}
+        </div>
+      )}
+
+      {/* Last Heard Data Grid */}
+      <section className="border border-[#1F2A3C] bg-[#111722] rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-[#1F2A3C] flex items-center justify-between gap-4">
+          <h2 className="text-sm font-semibold text-slate-100">Last Heard Activity</h2>
+          <span className="text-xs text-slate-400 font-mono tabular-nums">
+            Showing {filteredEntries.length} of {entries.length}
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse min-w-[760px]">
+            <thead>
+              <tr className="border-b border-[#1F2A3C] bg-[#0D131D] text-xs font-medium text-slate-400">
+                <th className="py-2.5 pl-5 pr-3 font-medium">Time (UTC)</th>
+                <th className="py-2.5 px-3 font-medium">Mode</th>
+                <th className="py-2.5 px-3 font-medium">Callsign / DMR ID</th>
+                <th className="py-2.5 px-3 font-medium">Target / Talkgroup</th>
+                <th className="py-2.5 px-3 font-medium">Source</th>
+                <th className="py-2.5 px-3 font-medium text-right">Duration</th>
+                <th className="py-2.5 px-3 font-medium text-right">BER</th>
+                <th className="py-2.5 pl-3 pr-5 font-medium text-right">Packet Loss</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1A2434] text-sm">
+              {loading ? (
+                Array.from({ length: 6 }).map((_, idx) => (
+                  <tr key={idx} className="h-10">
+                    <td className="py-2.5 pl-5 pr-3">
+                      <div className="h-3.5 w-16 rounded bg-[#1B2536]" />
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="h-3.5 w-20 rounded bg-[#1B2536]" />
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="h-3.5 w-28 rounded bg-[#1B2536]" />
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="h-3.5 w-24 rounded bg-[#1B2536]" />
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="h-3.5 w-10 rounded bg-[#1B2536]" />
+                    </td>
+                    <td className="py-2.5 px-3 text-right">
+                      <div className="h-3.5 w-12 ml-auto rounded bg-[#1B2536]" />
+                    </td>
+                    <td className="py-2.5 px-3 text-right">
+                      <div className="h-3.5 w-10 ml-auto rounded bg-[#1B2536]" />
+                    </td>
+                    <td className="py-2.5 pl-3 pr-5 text-right">
+                      <div className="h-3.5 w-10 ml-auto rounded bg-[#1B2536]" />
+                    </td>
+                  </tr>
+                ))
+              ) : filteredEntries.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-14 px-6 text-center">
+                    <p className="text-sm font-medium text-slate-300">
+                      {entries.length === 0
+                        ? 'No transmissions parsed yet from today’s MMDVM log.'
+                        : 'No transmissions match your current mode filter or search query.'}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      {entries.length === 0
+                        ? 'Incoming RF or network headers will appear here automatically via Server-Sent Events.'
+                        : 'Clear the search filter or switch back to All Modes to inspect recent traffic.'}
+                    </p>
+                  </td>
+                </tr>
+              ) : (
+                filteredEntries.map((row) => (
+                  <tr
+                    key={row.id}
+                    className="h-10 hover:bg-[#161E2C] transition-colors duration-100"
+                  >
+                    <td
+                      className="py-2.5 pl-5 pr-3 font-mono text-xs text-slate-400 tabular-nums whitespace-nowrap"
+                      title={row.timestamp}
+                    >
+                      {formatTimeOnly(row.timestamp)}
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 font-mono text-xs font-medium whitespace-nowrap ${getModeTextClass(
+                        row.modeGroup,
+                      )}`}
+                    >
+                      {row.mode}
+                    </td>
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <span className="font-mono font-semibold text-slate-100">
+                        {row.callsign}
+                      </span>
+                      {row.dmrId && row.dmrId !== row.callsign && (
+                        <span className="ml-2 font-mono text-xs text-slate-500 tabular-nums">
+                          {row.dmrId}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-xs text-slate-200 whitespace-nowrap">
+                      {row.target}
+                    </td>
+                    <td className="py-2.5 px-3 text-xs whitespace-nowrap">
+                      <span className={row.source === 'RF' ? 'text-amber-300 font-medium' : 'text-slate-400'}>
+                        {row.source}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-xs text-slate-200 text-right tabular-nums whitespace-nowrap">
+                      {row.duration !== null ? `${row.duration.toFixed(1)}s` : '—'}
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 font-mono text-xs font-medium text-right tabular-nums whitespace-nowrap ${getBerClass(
+                        row.ber,
+                      )}`}
+                    >
+                      {row.ber !== null ? `${row.ber.toFixed(1)}%` : '—'}
+                    </td>
+                    <td
+                      className={`py-2.5 pl-3 pr-5 font-mono text-xs text-right tabular-nums whitespace-nowrap ${getLossClass(
+                        row.packetLoss,
+                      )}`}
+                    >
+                      {row.packetLoss !== null ? `${row.packetLoss.toFixed(1)}%` : '—'}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       {/* Talkgroup & Reflector Connections */}
       <section className="border border-[#1F2A3C] bg-[#111722] rounded-lg overflow-hidden">
         <div className="px-5 py-3.5 border-b border-[#1F2A3C] flex flex-wrap items-center justify-between gap-3">
@@ -816,184 +994,6 @@ export function LiveActivityView({
               </form>
             );
           })}
-        </div>
-      </section>
-
-      {/* Filter & Search Toolbar */}
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-[#111722] border border-[#1F2A3C] rounded-lg overflow-x-auto">
-          {MODE_FILTERS.map((item) => {
-            const active = modeFilter === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setModeFilter(item.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
-                  active
-                    ? 'bg-[#1D283A] text-cyan-300'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="relative w-full md:w-72">
-          <Search
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-500"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter callsign, DMR ID, or TG..."
-            aria-label="Filter transmissions"
-            className="w-full h-9 pl-9 pr-3 text-sm bg-[#111722] border border-[#1F2A3C] rounded-lg text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 transition-colors"
-          />
-        </div>
-      </div>
-
-      {/* Error banner */}
-      {error && (
-        <div
-          role="alert"
-          className="px-4 py-3 text-sm text-rose-300 bg-rose-950/30 border border-rose-500/30 rounded-lg"
-        >
-          {error}
-        </div>
-      )}
-
-      {/* Last Heard Data Grid */}
-      <section className="border border-[#1F2A3C] bg-[#111722] rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-[#1F2A3C] flex items-center justify-between gap-4">
-          <h2 className="text-sm font-semibold text-slate-100">Last Heard Activity</h2>
-          <span className="text-xs text-slate-400 font-mono tabular-nums">
-            Showing {filteredEntries.length} of {entries.length}
-          </span>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[760px]">
-            <thead>
-              <tr className="border-b border-[#1F2A3C] bg-[#0D131D] text-xs font-medium text-slate-400">
-                <th className="py-2.5 pl-5 pr-3 font-medium">Time (UTC)</th>
-                <th className="py-2.5 px-3 font-medium">Mode</th>
-                <th className="py-2.5 px-3 font-medium">Callsign / DMR ID</th>
-                <th className="py-2.5 px-3 font-medium">Target / Talkgroup</th>
-                <th className="py-2.5 px-3 font-medium">Source</th>
-                <th className="py-2.5 px-3 font-medium text-right">Duration</th>
-                <th className="py-2.5 px-3 font-medium text-right">BER</th>
-                <th className="py-2.5 pl-3 pr-5 font-medium text-right">Packet Loss</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#1A2434] text-sm">
-              {loading ? (
-                Array.from({ length: 6 }).map((_, idx) => (
-                  <tr key={idx} className="h-10">
-                    <td className="py-2.5 pl-5 pr-3">
-                      <div className="h-3.5 w-16 rounded bg-[#1B2536]" />
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="h-3.5 w-20 rounded bg-[#1B2536]" />
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="h-3.5 w-28 rounded bg-[#1B2536]" />
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="h-3.5 w-24 rounded bg-[#1B2536]" />
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="h-3.5 w-10 rounded bg-[#1B2536]" />
-                    </td>
-                    <td className="py-2.5 px-3 text-right">
-                      <div className="h-3.5 w-12 ml-auto rounded bg-[#1B2536]" />
-                    </td>
-                    <td className="py-2.5 px-3 text-right">
-                      <div className="h-3.5 w-10 ml-auto rounded bg-[#1B2536]" />
-                    </td>
-                    <td className="py-2.5 pl-3 pr-5 text-right">
-                      <div className="h-3.5 w-10 ml-auto rounded bg-[#1B2536]" />
-                    </td>
-                  </tr>
-                ))
-              ) : filteredEntries.length === 0 ? (
-                <tr>
-                  <td colSpan={8} className="py-14 px-6 text-center">
-                    <p className="text-sm font-medium text-slate-300">
-                      {entries.length === 0
-                        ? 'No transmissions parsed yet from today’s MMDVM log.'
-                        : 'No transmissions match your current mode filter or search query.'}
-                    </p>
-                    <p className="mt-1 text-xs text-slate-500">
-                      {entries.length === 0
-                        ? 'Incoming RF or network headers will appear here automatically via Server-Sent Events.'
-                        : 'Clear the search filter or switch back to All Modes to inspect recent traffic.'}
-                    </p>
-                  </td>
-                </tr>
-              ) : (
-                filteredEntries.map((row) => (
-                  <tr
-                    key={row.id}
-                    className="h-10 hover:bg-[#161E2C] transition-colors duration-100"
-                  >
-                    <td
-                      className="py-2.5 pl-5 pr-3 font-mono text-xs text-slate-400 tabular-nums whitespace-nowrap"
-                      title={row.timestamp}
-                    >
-                      {formatTimeOnly(row.timestamp)}
-                    </td>
-                    <td
-                      className={`py-2.5 px-3 font-mono text-xs font-medium whitespace-nowrap ${getModeTextClass(
-                        row.modeGroup,
-                      )}`}
-                    >
-                      {row.mode}
-                    </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      <span className="font-mono font-semibold text-slate-100">
-                        {row.callsign}
-                      </span>
-                      {row.dmrId && row.dmrId !== row.callsign && (
-                        <span className="ml-2 font-mono text-xs text-slate-500 tabular-nums">
-                          {row.dmrId}
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-xs text-slate-200 whitespace-nowrap">
-                      {row.target}
-                    </td>
-                    <td className="py-2.5 px-3 text-xs whitespace-nowrap">
-                      <span className={row.source === 'RF' ? 'text-amber-300 font-medium' : 'text-slate-400'}>
-                        {row.source}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-xs text-slate-200 text-right tabular-nums whitespace-nowrap">
-                      {row.duration !== null ? `${row.duration.toFixed(1)}s` : '—'}
-                    </td>
-                    <td
-                      className={`py-2.5 px-3 font-mono text-xs font-medium text-right tabular-nums whitespace-nowrap ${getBerClass(
-                        row.ber,
-                      )}`}
-                    >
-                      {row.ber !== null ? `${row.ber.toFixed(1)}%` : '—'}
-                    </td>
-                    <td
-                      className={`py-2.5 pl-3 pr-5 font-mono text-xs text-right tabular-nums whitespace-nowrap ${getLossClass(
-                        row.packetLoss,
-                      )}`}
-                    >
-                      {row.packetLoss !== null ? `${row.packetLoss.toFixed(1)}%` : '—'}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
         </div>
       </section>
     </div>

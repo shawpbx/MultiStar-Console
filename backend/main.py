@@ -42,6 +42,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
+from backend.auth import AuthError, AuthManager
 from backend.lan_beacon import PythonLanBeaconService
 from backend.mmdvm_parser import HeardEntry, parse_mmdvm_line
 from backend.network_manager import NetworkManagerService
@@ -120,9 +121,11 @@ if MMDVM_SERVICE not in ALLOWED_SYSTEMD_UNITS:
 
 INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("install.sh", "bash", "install.sh"),
+    ("scripts/setup-https.sh", "bash", "scripts/setup-https.sh"),
     ("scripts/update-from-github.sh", "bash", "scripts/update-from-github.sh"),
     ("scripts/multistarconsole-net.py", "python", "scripts/multistarconsole-net.py"),
     ("scripts/hotspot-fallback.sh", "bash", "scripts/hotspot-fallback.sh"),
+    ("systemd/multistarconsole-nginx.conf", "text", "systemd/multistarconsole-nginx.conf"),
     ("systemd/multistarconsole-web.service", "ini", "systemd/multistarconsole-web.service"),
     ("systemd/multistarconsole-hotspot-fallback.service", "ini", "systemd/multistarconsole-hotspot-fallback.service"),
     ("systemd/multistarconsole-oled.service", "ini", "systemd/multistarconsole-oled.service"),
@@ -159,13 +162,40 @@ INSPECTABLE_FILES: list[tuple[str, str, str]] = [
     ("CREDITS.md", "markdown", "CREDITS.md"),
 ]
 
-_raw_http_port = os.getenv("PORT", "8000").strip()
-_http_port = int(_raw_http_port) if _raw_http_port.isdigit() else 8000
+_raw_http_port = os.getenv("PORT", "443").strip()
+_http_port = int(_raw_http_port) if _raw_http_port.isdigit() else 443
 lan_beacon = PythonLanBeaconService(
     mmdvm_ini_path=MMDVM_INI_PATH,
     http_port=_http_port,
     mock_mode=MOCK_MODE,
 )
+
+AUTH_FILE_PATH = Path(
+    os.getenv("MULTISTAR_AUTH_FILE", str(MMDVM_INI_PATH.parent / ".multistar-auth.json"))
+).resolve()
+auth_manager = AuthManager(AUTH_FILE_PATH)
+
+PUBLIC_API_PATHS = {
+    "/api/auth/status",
+    "/api/auth/setup",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/api/fleet/push-pull",
+}
+
+
+def _request_is_https(request: Request) -> bool:
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if forwarded_proto == "https":
+        return True
+    return request.url.scheme.lower() == "https"
+
+
+def _request_client_ip(request: Request) -> str:
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
 
 
 @asynccontextmanager
@@ -184,6 +214,77 @@ async def _app_lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="MultiStarConsole MMDVM API", version="1.0.0", lifespan=_app_lifespan)
+
+
+@app.middleware("http")
+async def _require_api_auth(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and request.method != "OPTIONS" and path not in PUBLIC_API_PATHS:
+        session = auth_manager.verify_bearer(request.headers.get("authorization"))
+        if session is None:
+            return JSONResponse({"detail": "Authentication required."}, status_code=401)
+    return await call_next(request)
+
+
+@app.get("/api/auth/status")
+async def api_auth_status(request: Request):
+    return auth_manager.get_status(
+        request.headers.get("authorization"),
+        _request_is_https(request),
+    )
+
+
+@app.post("/api/auth/setup")
+async def api_auth_setup(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        return await asyncio.to_thread(
+            auth_manager.setup_admin,
+            body.get("username", "admin"),
+            body.get("password", ""),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.post("/api/auth/login")
+async def api_auth_login(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        return await asyncio.to_thread(
+            auth_manager.login,
+            body.get("username", ""),
+            body.get("password", ""),
+            _request_client_ip(request),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(request: Request):
+    return auth_manager.logout(request.headers.get("authorization"))
+
+
+@app.post("/api/auth/change-password")
+async def api_auth_change_password(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object.")
+    try:
+        return await asyncio.to_thread(
+            auth_manager.change_password,
+            request.headers.get("authorization"),
+            body.get("currentPassword", ""),
+            body.get("newPassword", ""),
+            body.get("username"),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
 # ---------------------------------------------------------------------------

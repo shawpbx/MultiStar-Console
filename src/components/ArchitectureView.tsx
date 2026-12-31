@@ -12,7 +12,8 @@ interface ArchitectureViewProps {
 const DIRECTORY_TREE = `multistarconsole/
 ├── install.sh                       # Automated native installer for Raspberry Pi 4/5 & Debian 12/13
 ├── systemd/
-│   ├── multistarconsole-web.service # FastAPI web dashboard (/opt/multistarconsole/venv, port 8000)
+│   ├── multistarconsole-nginx.conf  # Nginx HTTPS reverse proxy (port 443 + HTTP->HTTPS redirect)
+│   ├── multistarconsole-web.service # FastAPI web dashboard (/run/multistarconsole/web.sock)
 │   ├── mmdvmhost.service            # MMDVMHost daemon (user mmdvm, dialout group, stdout log)
 │   ├── ysfgateway.service           # YSFGateway (System Fusion reflector gateway)
 │   ├── ysfparrot.service            # YSFParrot (Local System Fusion audio echo test server)

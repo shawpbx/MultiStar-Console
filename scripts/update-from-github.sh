@@ -415,6 +415,9 @@ EOF
   fi
   rm -f "${SUDO_DMR_TMP}"
 fi
+if [[ -f "${INSTALL_DIR}/scripts/setup-https.sh" ]]; then
+  bash "${INSTALL_DIR}/scripts/setup-https.sh" "${INSTALL_DIR}" || true
+fi
 systemctl daemon-reload
 systemctl enable multistarconsole-hotspot-fallback.service 2>/dev/null || true
 # Disable DGIdGateway, P25Gateway, and NXDNGateway by default on boot;

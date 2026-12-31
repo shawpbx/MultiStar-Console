@@ -7,11 +7,18 @@ import { DgidConfigView } from './components/DgidConfigView';
 import { FleetControlView } from './components/FleetControlView';
 import { FleetStatusPage } from './components/FleetStatusPage';
 import { LiveActivityView } from './components/LiveActivityView';
+import { LoginView, type AuthSessionResult } from './components/LoginView';
 import { NetworkView } from './components/NetworkView';
 import { RawLogView } from './components/RawLogView';
 import { ServiceControlView } from './components/ServiceControlView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import {
+  installAuthFetch,
+  setAuthToken,
+  setOnUnauthorized,
+  streamSseWithAuth,
+} from './lib/authFetch';
 import type {
   ConnectionsResponse,
   CrossModeBridgeId,
@@ -41,11 +48,33 @@ const SETUP_SUB_TABS: Array<{ id: SetupSubTab; label: string; icon: typeof Slide
   { id: 'install', label: 'Install & System', icon: FileCode2 },
 ];
 
+installAuthFetch();
+
+interface AuthStatusState {
+  checking: boolean;
+  authenticated: boolean;
+  needsSetup: boolean;
+  envPasswordConfigured: boolean;
+  httpsActive: boolean;
+  username: string | null;
+  defaultUsername: string;
+}
+
 export default function App() {
   const isStandaloneBeacon =
     typeof window !== 'undefined' &&
     (window.location.port === '3099' ||
       new URLSearchParams(window.location.search).get('view') === 'beacon');
+
+  const [authState, setAuthState] = useState<AuthStatusState>({
+    checking: true,
+    authenticated: false,
+    needsSetup: false,
+    envPasswordConfigured: false,
+    httpsActive: typeof window !== 'undefined' && window.location.protocol === 'https:',
+    username: null,
+    defaultUsername: 'admin',
+  });
 
   const [activeTab, setActiveTab] = useState<NavTab>(isStandaloneBeacon ? 'beacon' : 'live');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -149,18 +178,116 @@ export default function App() {
     }
   }, []);
 
+  const fetchAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/status');
+      if (!res.ok) throw new Error('Unable to check login status');
+      const data = await res.json();
+      setAuthState({
+        checking: false,
+        authenticated: Boolean(data.authenticated),
+        needsSetup: Boolean(data.needsSetup),
+        envPasswordConfigured: Boolean(data.envPasswordConfigured),
+        httpsActive: Boolean(data.httpsActive),
+        username: data.username ? String(data.username) : null,
+        defaultUsername: data.defaultUsername ? String(data.defaultUsername) : 'admin',
+      });
+    } catch {
+      setAuthState((prev) => ({
+        ...prev,
+        checking: false,
+        authenticated: false,
+      }));
+    }
+  }, []);
+
   useEffect(() => {
+    setOnUnauthorized(() => {
+      setAuthState((prev) => ({
+        ...prev,
+        checking: false,
+        authenticated: false,
+        username: null,
+      }));
+    });
+    void fetchAuthStatus();
+    return () => setOnUnauthorized(null);
+  }, [fetchAuthStatus]);
+
+  const handleAuthenticated = useCallback((session: AuthSessionResult) => {
+    setAuthToken(session.token);
+    setAuthState((prev) => ({
+      ...prev,
+      checking: false,
+      authenticated: true,
+      needsSetup: false,
+      username: session.username,
+    }));
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore network error on sign out
+    } finally {
+      setAuthToken(null);
+      setAuthState((prev) => ({
+        ...prev,
+        authenticated: false,
+        username: null,
+      }));
+      void fetchAuthStatus();
+    }
+  }, [fetchAuthStatus]);
+
+  const handleChangePassword = useCallback(
+    async (payload: { currentPassword: string; newPassword: string; username?: string }) => {
+      const res = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Unable to update password.');
+      }
+      if (data.token) {
+        setAuthToken(String(data.token));
+      }
+      pushToast('success', data.message || 'Password updated successfully.');
+    },
+    [pushToast],
+  );
+
+  useEffect(() => {
+    if (!authState.authenticated) return;
     void fetchConfig();
     void fetchCrossmode();
     void fetchConnections();
     void fetchUpdateState();
     void fetchDgidMode();
-  }, [fetchConfig, fetchCrossmode, fetchConnections, fetchUpdateState, fetchDgidMode]);
+  }, [
+    authState.authenticated,
+    fetchConfig,
+    fetchCrossmode,
+    fetchConnections,
+    fetchUpdateState,
+    fetchDgidMode,
+  ]);
 
   useEffect(() => {
-    if (!updateBusy) return;
+    if (!updateBusy || !authState.authenticated) return;
     let cancelled = false;
     let sawServerRestart = false;
+
+    const redirectOrReload = () => {
+      if (window.location.port === '8000') {
+        window.location.href = `https://${window.location.hostname}${window.location.pathname}`;
+      } else {
+        window.location.reload();
+      }
+    };
 
     const timer = window.setInterval(async () => {
       if (cancelled) return;
@@ -173,7 +300,7 @@ export default function App() {
 
         if (sawServerRestart && data.status !== 'updating') {
           setUpdateBusy(false);
-          window.location.reload();
+          redirectOrReload();
           return;
         }
 
@@ -181,9 +308,7 @@ export default function App() {
           setUpdateBusy(false);
           pushToast('success', data.message || 'MultiStarConsole updated from GitHub.');
           if (!data.mockMode) {
-            window.setTimeout(() => {
-              window.location.reload();
-            }, 2500);
+            window.setTimeout(redirectOrReload, 2500);
           }
         } else if (data.status === 'error') {
           setUpdateBusy(false);
@@ -199,75 +324,83 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [updateBusy, pushToast]);
+  }, [updateBusy, authState.authenticated, pushToast]);
 
-  // Real-time Server-Sent Events connection to MMDVM log tail
+  // Real-time Server-Sent Events connection to MMDVM log tail (authenticated Bearer stream)
   useEffect(() => {
-    let source: EventSource | null = null;
+    if (!authState.authenticated) return;
+    let controller: AbortController | null = null;
     let reconnectTimer: number | null = null;
     let unmounted = false;
 
     const connect = () => {
       if (unmounted) return;
+      controller = new AbortController();
       setStreamState((prev) => (prev === 'connected' ? 'connected' : 'connecting'));
-      source = new EventSource('/api/logs/stream');
 
-      source.onopen = () => {
-        if (unmounted) return;
-        setStreamState('connected');
-        setLogError(null);
-      };
-
-      source.onmessage = (event) => {
-        if (unmounted) return;
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === 'snapshot') {
-            setEntries(Array.isArray(msg.entries) ? msg.entries : []);
-            setRawLines(Array.isArray(msg.rawLines) ? msg.rawLines : []);
-            setActiveTransmission(msg.activeTransmission || null);
-            if (msg.status) setStatus(msg.status);
-            setLoadingLogs(false);
-          } else if (msg.type === 'line') {
-            if (typeof msg.rawLine === 'string') {
-              setRawLines((prev) => [...prev.slice(-249), msg.rawLine]);
+      void streamSseWithAuth(
+        '/api/logs/stream',
+        {
+          onOpen: () => {
+            if (unmounted) return;
+            setStreamState('connected');
+            setLogError(null);
+          },
+          onMessage: (raw) => {
+            if (unmounted) return;
+            try {
+              const msg = JSON.parse(raw);
+              if (msg.type === 'snapshot') {
+                setEntries(Array.isArray(msg.entries) ? msg.entries : []);
+                setRawLines(Array.isArray(msg.rawLines) ? msg.rawLines : []);
+                setActiveTransmission(msg.activeTransmission || null);
+                if (msg.status) setStatus(msg.status);
+                setLoadingLogs(false);
+              } else if (msg.type === 'line') {
+                if (typeof msg.rawLine === 'string') {
+                  setRawLines((prev) => [...prev.slice(-249), msg.rawLine]);
+                }
+                setActiveTransmission(msg.activeTransmission || null);
+                if (msg.entry && msg.entry.status === 'completed') {
+                  const incoming: HeardEntry = msg.entry;
+                  setEntries((prev) => {
+                    if (prev.some((item) => item.id === incoming.id)) return prev;
+                    return [incoming, ...prev].slice(0, 150);
+                  });
+                }
+                if (msg.activeTransmission !== undefined) {
+                  setStatus((prev) => (prev ? { ...prev, activeTransmission: msg.activeTransmission } : prev));
+                }
+              } else if (msg.type === 'heartbeat' && msg.status) {
+                setStatus(msg.status);
+                setActiveTransmission(msg.status.activeTransmission || null);
+              }
+            } catch {
+              // Ignore malformed SSE frames
             }
-            setActiveTransmission(msg.activeTransmission || null);
-            if (msg.entry && msg.entry.status === 'completed') {
-              const incoming: HeardEntry = msg.entry;
-              setEntries((prev) => {
-                if (prev.some((item) => item.id === incoming.id)) return prev;
-                return [incoming, ...prev].slice(0, 150);
-              });
-            }
-            if (msg.activeTransmission !== undefined) {
-              setStatus((prev) => (prev ? { ...prev, activeTransmission: msg.activeTransmission } : prev));
-            }
-          } else if (msg.type === 'heartbeat' && msg.status) {
-            setStatus(msg.status);
-            setActiveTransmission(msg.status.activeTransmission || null);
-          }
-        } catch {
-          // Ignore malformed SSE frames
-        }
-      };
-
-      source.onerror = () => {
+          },
+          onError: (statusCode) => {
+            if (unmounted || statusCode === 401) return;
+            setStreamState('reconnecting');
+            reconnectTimer = window.setTimeout(connect, 2500);
+          },
+        },
+        controller.signal,
+      ).catch(() => {
         if (unmounted) return;
         setStreamState('reconnecting');
-        source?.close();
         reconnectTimer = window.setTimeout(connect, 2500);
-      };
+      });
     };
 
     connect();
 
     return () => {
       unmounted = true;
-      source?.close();
+      controller?.abort();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
     };
-  }, []);
+  }, [authState.authenticated]);
 
   const handleServiceAction = async (action: 'start' | 'stop' | 'restart') => {
     setServiceBusy(true);
@@ -465,6 +598,25 @@ export default function App() {
     activeTab === 'logs' ||
     activeTab === 'install';
 
+  if (authState.checking) {
+    return (
+      <div className="min-h-screen bg-[#090D14] text-slate-400 flex items-center justify-center text-sm">
+        Checking session…
+      </div>
+    );
+  }
+
+  if (!authState.authenticated) {
+    return (
+      <LoginView
+        needsSetup={authState.needsSetup}
+        httpsActive={authState.httpsActive}
+        defaultUsername={authState.defaultUsername}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
   if (isStandaloneBeacon) {
     return <FleetStatusPage standalone onNotify={pushToast} />;
   }
@@ -490,6 +642,10 @@ export default function App() {
         <TopBar
           activeTab={activeTab}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          username={authState.username}
+          envPasswordConfigured={authState.envPasswordConfigured}
+          onLogout={() => void handleLogout()}
+          onChangePassword={handleChangePassword}
         />
 
         <main className="flex-1 px-5 lg:px-8 py-6 max-w-[1440px] w-full">

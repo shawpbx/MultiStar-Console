@@ -442,7 +442,6 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
   }
 
   const hotspotActive = Boolean(data?.hotspot.active);
-  const apDashboardPort = typeof window !== 'undefined' && window.location.port ? window.location.port : '8000';
 
   return (
     <div className="space-y-6">
@@ -551,7 +550,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
               <p className="text-cyan-100/80 leading-relaxed">
                 Plug a computer directly into <code className="font-mono">eth0</code> and open{' '}
                 <code className="font-mono text-cyan-200">
-                  http://{ethIface?.ipv4 || data.ethSetup?.ipAddress || '10.42.1.1'}:{apDashboardPort}
+                  https://{ethIface?.ipv4 || data.ethSetup?.ipAddress || '10.42.1.1'}
                 </code>{' '}
                 to configure Wi-Fi as a client without needing an internet router.
               </p>
@@ -956,7 +955,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
                 Broadcasting SSID <strong className="font-mono text-amber-100">{data.hotspot.ssid}</strong> on{' '}
                 <span className="font-mono">{data.hotspot.iface}</span> — dashboard reachable at{' '}
                 <code className="font-mono text-cyan-300">
-                  http://{data.hotspot.ipAddress}:{apDashboardPort}
+                  https://{data.hotspot.ipAddress}
                 </code>
               </span>
             </div>

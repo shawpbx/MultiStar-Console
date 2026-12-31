@@ -121,7 +121,9 @@ apt-get install -y --no-install-recommends \
   libsamplerate0-dev \
   mosquitto \
   network-manager \
+  nginx \
   nlohmann-json3-dev \
+  openssl \
   pkg-config \
   python3 \
   python3-pip \
@@ -693,9 +695,13 @@ rm -f /etc/sudoers.d/dockstar
 # ---------------------------------------------------------------------------
 # 9. Enable & Start Services
 # ---------------------------------------------------------------------------
-log "Enabling and starting systemd services..."
+log "Configuring HTTPS (Nginx on ports 80/443 -> FastAPI Unix socket) and starting systemd services..."
+if [[ -f "${INSTALL_DIR}/scripts/setup-https.sh" ]]; then
+  bash "${INSTALL_DIR}/scripts/setup-https.sh" "${INSTALL_DIR}"
+fi
 systemctl daemon-reload
 systemctl enable --now multistarconsole-web.service
+systemctl reload-or-restart nginx.service 2>/dev/null || true
 systemctl enable --now multistarconsole-oled.service || true
 systemctl enable multistarconsole-hotspot-fallback.service 2>/dev/null || true
 # Disable DGIdGateway, P25Gateway, and NXDNGateway by default on boot;
@@ -723,12 +729,12 @@ cat <<EOF
 ========================================================================
  MultiStarConsole installation complete!
 ========================================================================
- Dashboard URL : http://${HOST_IP}:8000
+ Dashboard URL : https://${HOST_IP}  (HTTP automatically redirects to HTTPS)
  Config Dir    : ${CONFIG_DIR}
  Log Dir       : ${LOG_DIR}
 
  Next steps:
-   1. Open http://${HOST_IP}:8000 -> Setup -> Configuration
+   1. Open https://${HOST_IP} (create your admin login on first visit) -> Setup -> Configuration
    2. Set your Callsign, DMR ID, TX/RX Frequency, and Hardware Profile (USB or Pi GPIO Simplex/Duplex)
    3. Enable OLED Display (Type 3 = 0.96" SSD1306, Type 6 = 1.3" SH1106) if attached via I2C
    4. Enable your desired digital modes and click "Save & Restart MMDVMHost"

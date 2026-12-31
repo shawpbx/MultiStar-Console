@@ -649,7 +649,7 @@ export class ExpressNetworkManager {
         for (const p of this.mockProfiles) p.active = false;
         return {
           ok: true,
-          message: `Wi-Fi Hotspot '${ssid}' started on wlan0 (http://${ipAddress}:8000) [Mock Mode].`,
+          message: `Wi-Fi Hotspot '${ssid}' started on wlan0 (https://${ipAddress}) [Mock Mode].`,
         };
       }
       return { ok: true, message: `Saved Wi-Fi Hotspot settings for '${ssid}' (Mock Mode).` };
@@ -858,7 +858,7 @@ export class ExpressNetworkManager {
         };
         return {
           ok: true,
-          message: `Direct eth0 setup mode active (http://${cidr.split('/')[0]}:8000). Plug in via eth0 to configure Wi-Fi client (Mock Mode).`,
+          message: `Direct eth0 setup mode active (https://${cidr.split('/')[0]}). Plug in via eth0 to configure Wi-Fi client (Mock Mode).`,
         };
       }
 

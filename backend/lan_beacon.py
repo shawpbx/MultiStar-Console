@@ -645,7 +645,7 @@ def _validate_incoming_beacon(raw: Any, src_ip: str) -> Optional[dict[str, Any]]
             if label and 1 <= pnum <= 65535:
                 ports[label] = pnum
 
-    web_ui_url = sanitize_web_ui_url(raw.get("webUiUrl"), f"http://{ip_address}:8000")
+    web_ui_url = sanitize_web_ui_url(raw.get("webUiUrl"), f"https://{ip_address}")
     uptime_raw = raw.get("uptimeSec")
     uptime_sec = max(0, int(uptime_raw)) if isinstance(uptime_raw, (int, float)) else 0
 
@@ -676,7 +676,7 @@ class PythonLanBeaconService:
         self,
         mmdvm_ini_path: Path,
         config_path: Optional[Path] = None,
-        http_port: int = 8000,
+        http_port: int = 443,
         mock_mode: bool = False,
     ) -> None:
         self.instance_id = str(uuid.uuid4())
@@ -772,7 +772,10 @@ class PythonLanBeaconService:
             },
             "activeModes": ov["activeModes"] if ov.get("activeModes") else list(self.last_scraped["activeModes"]),
             "ports": merged_ports,
-            "webUiUrl": sanitize_web_ui_url(ov.get("webUiUrl"), f"http://{ip_addr}:{self.http_port}"),
+            "webUiUrl": sanitize_web_ui_url(
+                ov.get("webUiUrl"),
+                f"https://{ip_addr}" if self.http_port == 443 else f"http://{ip_addr}:{self.http_port}",
+            ),
             "uptimeSec": max(0, (now_ms - self.boot_time_ms) // 1000),
             "lastSeen": now_ms,
             "siteNote": ov.get("siteNote") or "",
@@ -797,7 +800,7 @@ class PythonLanBeaconService:
                 "rf": {"rxFreqMhz": 446.1, "txFreqMhz": 446.1, "toneOrCc": "PL 100.0"},
                 "activeModes": ["ASL3", "FM", "USRP"],
                 "ports": {"IAX2": 4569, "USRP TX": 34001, "USRP RX": 32001},
-                "webUiUrl": f"http://{subnet}.50:8000",
+                "webUiUrl": f"https://{subnet}.50",
                 "uptimeSec": 184220,
                 "lastSeen": now_ms - 4_000,
                 "siteNote": "Shack AllStarLink 3 simplex node",
@@ -815,7 +818,7 @@ class PythonLanBeaconService:
                 "rf": {"rxFreqMhz": 438.8125, "txFreqMhz": 438.8125, "toneOrCc": "CC1"},
                 "activeModes": ["ASL3", "DMR", "USRP"],
                 "ports": {"IAX2": 4569, "AB USRP TX": 34002, "AB TLV TX": 31100},
-                "webUiUrl": f"http://{subnet}.51:8000",
+                "webUiUrl": f"https://{subnet}.51",
                 "uptimeSec": 92410,
                 "lastSeen": now_ms - 8_000,
                 "siteNote": "MultiStar-Console bridge node · Garage rack",
@@ -1038,7 +1041,7 @@ class PythonLanBeaconService:
             },
             "activeModes": modes,
             "ports": ports,
-            "webUiUrl": sanitize_web_ui_url(payload.get("webUiUrl"), f"http://{ip_addr}:8000"),
+            "webUiUrl": sanitize_web_ui_url(payload.get("webUiUrl"), f"https://{ip_addr}"),
             "uptimeSec": 120,
             "lastSeen": int(time.time() * 1000),
             "siteNote": str(payload.get("siteNote") or "Simulated LAN peer").strip()[:160],

@@ -887,7 +887,7 @@ def _action_hotspot_start(payload: dict[str, Any]) -> dict[str, Any]:
     ap_ip = meta["cidr"].split("/")[0]
     return {
         "ok": True,
-        "message": f"Wi-Fi Hotspot '{meta['ssid']}' is active on {meta['iface']} (http://{ap_ip}:8000).",
+        "message": f"Wi-Fi Hotspot '{meta['ssid']}' is active on {meta['iface']} (https://{ap_ip}).",
     }
 
 
@@ -1003,7 +1003,7 @@ def _reconcile_nat_and_fallback(
             "ok": True,
             "activeDirection": "none",
             "ethSetupStarted": True,
-            "message": f"No internet detected; enabled direct eth0 setup mode (http://{setup_ip}:8000) for Wi-Fi client configuration.",
+            "message": f"No internet detected; enabled direct eth0 setup mode (https://{setup_ip}) for Wi-Fi client configuration.",
         }
 
     if wifi_to_eth and not wifi_internet and not eth_to_wifi:
@@ -1128,7 +1128,7 @@ def _action_eth_setup(payload: dict[str, Any]) -> dict[str, Any]:
     ip_addr = cidr.split("/")[0]
     return {
         "ok": True,
-        "message": f"Direct eth0 setup mode active on {eth_iface} (http://{ip_addr}:8000). Connect via eth0 to configure Wi-Fi client.",
+        "message": f"Direct eth0 setup mode active on {eth_iface} (https://{ip_addr}). Connect via eth0 to configure Wi-Fi client.",
     }
 
 
