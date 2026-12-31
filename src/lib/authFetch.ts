@@ -2,8 +2,6 @@
 
 let inMemoryToken: string | null = null;
 let unauthorizedHandler: (() => void) | null = null;
-let fetchInstalled = false;
-let nativeFetch: typeof window.fetch | null = null;
 
 export function getAuthToken(): string | null {
   return inMemoryToken;
@@ -25,8 +23,9 @@ function isSameOriginApiUrl(input: RequestInfo | URL): { isApi: boolean; pathnam
         : input instanceof URL
           ? input.toString()
           : input.url;
-    const resolved = new URL(raw, window.location.origin);
-    if (resolved.origin !== window.location.origin) {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+    const resolved = new URL(raw, origin);
+    if (resolved.origin !== origin) {
       return { isApi: false, pathname: resolved.pathname };
     }
     return { isApi: resolved.pathname.startsWith('/api/'), pathname: resolved.pathname };
@@ -35,41 +34,39 @@ function isSameOriginApiUrl(input: RequestInfo | URL): { isApi: boolean; pathnam
   }
 }
 
-export function installAuthFetch(): void {
-  if (fetchInstalled || typeof window === 'undefined') return;
-  fetchInstalled = true;
-  nativeFetch = window.fetch.bind(window);
+/**
+ * Authenticated fetch wrapper for same-origin `/api/*` requests.
+ * Attaches the in-memory Bearer token without mutating `window.fetch`
+ * (which is getter-only in hardened browser / iframe runtimes).
+ */
+export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const { isApi, pathname } = isSameOriginApiUrl(input);
 
-  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const baseFetch = nativeFetch!;
-    const { isApi, pathname } = isSameOriginApiUrl(input);
+  if (!isApi) {
+    return fetch(input, init);
+  }
 
-    if (!isApi) {
-      return baseFetch(input, init);
-    }
+  const headers = new Headers(
+    init?.headers ?? (input instanceof Request ? input.headers : undefined),
+  );
+  if (inMemoryToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  }
 
-    const headers = new Headers(
-      init?.headers ?? (input instanceof Request ? input.headers : undefined),
-    );
-    if (inMemoryToken && !headers.has('Authorization')) {
-      headers.set('Authorization', `Bearer ${inMemoryToken}`);
-    }
+  const response = await fetch(input, { ...init, headers });
 
-    const response = await baseFetch(input, { ...init, headers });
+  const isPublicAuthPath =
+    pathname === '/api/auth/status' ||
+    pathname === '/api/auth/login' ||
+    pathname === '/api/auth/setup' ||
+    pathname === '/api/auth/logout';
 
-    const isPublicAuthPath =
-      pathname === '/api/auth/status' ||
-      pathname === '/api/auth/login' ||
-      pathname === '/api/auth/setup' ||
-      pathname === '/api/auth/logout';
+  if (response.status === 401 && !isPublicAuthPath) {
+    inMemoryToken = null;
+    unauthorizedHandler?.();
+  }
 
-    if (response.status === 401 && !isPublicAuthPath) {
-      inMemoryToken = null;
-      unauthorizedHandler?.();
-    }
-
-    return response;
-  };
+  return response;
 }
 
 export interface SseStreamHandlers {
@@ -79,7 +76,7 @@ export interface SseStreamHandlers {
 }
 
 /**
- * Streams a Server-Sent Events endpoint using fetch() so Authorization: Bearer
+ * Streams a Server-Sent Events endpoint using apiFetch() so Authorization: Bearer
  * headers are sent securely without placing tokens in URL query parameters.
  */
 export async function streamSseWithAuth(
@@ -87,14 +84,9 @@ export async function streamSseWithAuth(
   handlers: SseStreamHandlers,
   signal: AbortSignal,
 ): Promise<void> {
-  const headers = new Headers({ Accept: 'text/event-stream' });
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
-  }
-
-  const res = await fetch(url, {
+  const res = await apiFetch(url, {
     method: 'GET',
-    headers,
+    headers: { Accept: 'text/event-stream' },
     cache: 'no-store',
     signal,
   });

@@ -9,6 +9,7 @@ import type {
   ModeGroup,
   ServiceStatus,
 } from '../types';
+import { apiFetch } from '../lib/authFetch';
 
 interface LiveActivityViewProps {
   entries: HeardEntry[];
@@ -305,7 +306,7 @@ export function LiveActivityView({
     setUpdatingHosts(true);
     setHostUpdateNotice(null);
     try {
-      const res = await fetch('/api/hostfiles/update', {
+      const res = await apiFetch('/api/hostfiles/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),

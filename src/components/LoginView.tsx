@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Eye, EyeOff, Lock, Radio, ShieldCheck } from 'lucide-react';
+import { apiFetch } from '../lib/authFetch';
 
 export interface AuthSessionResult {
   token: string;
@@ -58,7 +59,7 @@ export function LoginView({
     setSubmitting(true);
     try {
       const endpoint = needsSetup ? '/api/auth/setup' : '/api/auth/login';
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: cleanUser, password }),

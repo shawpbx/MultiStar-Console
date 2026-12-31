@@ -14,6 +14,7 @@ import type {
   ServiceStatus,
   ServicesOverviewResponse,
 } from '../types';
+import { apiFetch } from '../lib/authFetch';
 
 interface ServiceControlViewProps {
   onNotify: (tone: 'success' | 'error', text: string) => void;
@@ -55,7 +56,7 @@ export function ServiceControlView({
         setLoading(true);
       }
       try {
-        const res = await fetch('/api/services');
+        const res = await apiFetch('/api/services');
         if (!res.ok) throw new Error(`HTTP ${res.status}: Unable to load services`);
         const data: ServicesOverviewResponse = await res.json();
         setOverview(data);
@@ -83,7 +84,7 @@ export function ServiceControlView({
   ) => {
     setBusyUnits((prev) => ({ ...prev, [service.unit]: action }));
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/services/${encodeURIComponent(service.unit)}/${action}`,
         { method: 'POST' },
       );
@@ -120,7 +121,7 @@ export function ServiceControlView({
     const action = confirmPower;
     setPowerBusy(true);
     try {
-      const res = await fetch(`/api/system/power/${action}`, {
+      const res = await apiFetch(`/api/system/power/${action}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ confirm: true }),

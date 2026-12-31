@@ -531,6 +531,9 @@ fi
 if [[ -f "${INSTALL_DIR}/scripts/hotspot-fallback.sh" ]]; then
   install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/hotspot-fallback.sh" /usr/local/sbin/multistarconsole-hotspot-fallback
 fi
+if [[ -f "${INSTALL_DIR}/scripts/multistarconsole-passwd.sh" ]]; then
+  install -m 0755 -o root -g root "${INSTALL_DIR}/scripts/multistarconsole-passwd.sh" /usr/local/sbin/multistarconsole-passwd
+fi
 
 # Grant dialout/tty/gpio/i2c supplementary groups to mmdvmhost.service & multistarconsole-web.service
 MMDVM_EXTRA_GROUPS="dialout tty"

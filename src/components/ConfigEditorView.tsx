@@ -13,6 +13,7 @@ import type {
   OledConfig,
   UsbSerialDevice,
 } from '../types';
+import { apiFetch } from '../lib/authFetch';
 
 interface ConfigEditorViewProps {
   config: MmdvmConfig | null;
@@ -374,7 +375,7 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
   const fetchHostFiles = useCallback(async () => {
     setLoadingHostFiles(true);
     try {
-      const res = await fetch('/api/hostfiles');
+      const res = await apiFetch('/api/hostfiles');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data: HostFilesStatus = await res.json();
       setHostFiles(data);
@@ -391,7 +392,7 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
     setHostUpdateError(null);
     setHostUpdateMessage(null);
     try {
-      const res = await fetch('/api/hostfiles/update', {
+      const res = await apiFetch('/api/hostfiles/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(targets ? { targets } : {}),
@@ -439,7 +440,7 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
     setScanningUsb(true);
     setUsbScanError(null);
     try {
-      const res = await fetch('/api/modem/devices');
+      const res = await apiFetch('/api/modem/devices');
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -458,7 +459,7 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
     setProbingModem(true);
     setProbeError(null);
     try {
-      const res = await fetch('/api/modem/probe', {
+      const res = await apiFetch('/api/modem/probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

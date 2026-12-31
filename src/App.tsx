@@ -14,7 +14,7 @@ import { ServiceControlView } from './components/ServiceControlView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import {
-  installAuthFetch,
+  apiFetch,
   setAuthToken,
   setOnUnauthorized,
   streamSseWithAuth,
@@ -47,8 +47,6 @@ const SETUP_SUB_TABS: Array<{ id: SetupSubTab; label: string; icon: typeof Slide
   { id: 'logs', label: 'Raw Log', icon: Terminal },
   { id: 'install', label: 'Install & System', icon: FileCode2 },
 ];
-
-installAuthFetch();
 
 interface AuthStatusState {
   checking: boolean;
@@ -112,7 +110,7 @@ export default function App() {
   const fetchConfig = useCallback(async () => {
     setLoadingConfig(true);
     try {
-      const res = await fetch('/api/config');
+      const res = await apiFetch('/api/config');
       if (!res.ok) throw new Error('Unable to load MMDVM.ini');
       const data: MmdvmConfig = await res.json();
       setConfig(data);
@@ -126,7 +124,7 @@ export default function App() {
   const fetchCrossmode = useCallback(async () => {
     setLoadingCrossmode(true);
     try {
-      const res = await fetch('/api/crossmode');
+      const res = await apiFetch('/api/crossmode');
       if (!res.ok) throw new Error('Unable to load CrossMode.ini');
       const data: CrossModeConfig = await res.json();
       setCrossmode(data);
@@ -140,7 +138,7 @@ export default function App() {
   const fetchConnections = useCallback(async () => {
     setLoadingConnections(true);
     try {
-      const res = await fetch('/api/connections');
+      const res = await apiFetch('/api/connections');
       if (!res.ok) throw new Error('Unable to load talkgroup connections');
       const data: ConnectionsResponse = await res.json();
       setConnections(data);
@@ -153,7 +151,7 @@ export default function App() {
 
   const fetchUpdateState = useCallback(async () => {
     try {
-      const res = await fetch('/api/system/update');
+      const res = await apiFetch('/api/system/update');
       if (!res.ok) return;
       const data: SystemUpdateStatus = await res.json();
       setUpdateState(data);
@@ -167,7 +165,7 @@ export default function App() {
 
   const fetchDgidMode = useCallback(async () => {
     try {
-      const res = await fetch('/api/ysf-services');
+      const res = await apiFetch('/api/ysf-services');
       if (!res.ok) return;
       const data = await res.json();
       if (data?.routingMode === 'dgidgateway' || data?.routingMode === 'ysfgateway') {
@@ -180,7 +178,7 @@ export default function App() {
 
   const fetchAuthStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/auth/status');
+      const res = await apiFetch('/api/auth/status');
       if (!res.ok) throw new Error('Unable to check login status');
       const data = await res.json();
       setAuthState({
@@ -227,7 +225,7 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST' });
+      await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
       // ignore network error on sign out
     } finally {
@@ -243,7 +241,7 @@ export default function App() {
 
   const handleChangePassword = useCallback(
     async (payload: { currentPassword: string; newPassword: string; username?: string }) => {
-      const res = await fetch('/api/auth/change-password', {
+      const res = await apiFetch('/api/auth/change-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -292,7 +290,7 @@ export default function App() {
     const timer = window.setInterval(async () => {
       if (cancelled) return;
       try {
-        const res = await fetch('/api/system/update');
+        const res = await apiFetch('/api/system/update');
         if (!res.ok) return;
         const data: SystemUpdateStatus = await res.json();
         if (cancelled) return;
@@ -405,7 +403,7 @@ export default function App() {
   const handleServiceAction = async (action: 'start' | 'stop' | 'restart') => {
     setServiceBusy(true);
     try {
-      const res = await fetch(`/api/service/${action}`, { method: 'POST' });
+      const res = await apiFetch(`/api/service/${action}`, { method: 'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || `Failed to ${action} MMDVMHost`);
       if (data.status) {
@@ -425,7 +423,7 @@ export default function App() {
     payload: MmdvmConfigSavePayload,
     restartAfter: boolean,
   ) => {
-    const res = await fetch('/api/config', {
+    const res = await apiFetch('/api/config', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -446,7 +444,7 @@ export default function App() {
   };
 
   const handleSaveCrossMode = async (payload: CrossModeSavePayload) => {
-    const res = await fetch('/api/crossmode', {
+    const res = await apiFetch('/api/crossmode', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -471,7 +469,7 @@ export default function App() {
     action: 'start' | 'stop' | 'restart',
   ) => {
     try {
-      const res = await fetch(`/api/crossmode/${bridge}/${action}`, { method: 'POST' });
+      const res = await apiFetch(`/api/crossmode/${bridge}/${action}`, { method: 'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || `Failed to ${action} ${bridge}`);
       if (data.crossmode) {
@@ -486,7 +484,7 @@ export default function App() {
 
   const handleConnectMode = async (mode: DigitalModeId, target: string, slot?: 1 | 2) => {
     try {
-      const res = await fetch(`/api/connections/${mode}`, {
+      const res = await apiFetch(`/api/connections/${mode}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(slot ? { target, slot } : { target }),
@@ -504,7 +502,7 @@ export default function App() {
 
   const handleDisconnectMode = async (mode: DigitalModeId, slot?: 1 | 2) => {
     try {
-      const res = await fetch(`/api/connections/${mode}/disconnect`, {
+      const res = await apiFetch(`/api/connections/${mode}/disconnect`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(slot ? { slot } : {}),
@@ -524,7 +522,7 @@ export default function App() {
     setDgidBusy(true);
     const mode = enabled ? 'dgidgateway' : 'ysfgateway';
     try {
-      const res = await fetch('/api/ysf-services/routing-mode', {
+      const res = await apiFetch('/api/ysf-services/routing-mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode }),
@@ -552,7 +550,7 @@ export default function App() {
     if (updateBusy) return;
     setUpdateBusy(true);
     try {
-      const res = await fetch('/api/system/update', { method: 'POST' });
+      const res = await apiFetch('/api/system/update', { method: 'POST' });
       const rawText = await res.text();
       let data: { detail?: string; state?: SystemUpdateStatus } = {};
       if (rawText) {

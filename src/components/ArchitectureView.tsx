@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, Download, GitBranch, RefreshCw, RotateCw } from 'lucide-react';
 import type { ProjectFileItem, SystemUpdateStatus } from '../types';
+import { apiFetch } from '../lib/authFetch';
 
 interface ArchitectureViewProps {
   updateState: SystemUpdateStatus | null;
@@ -60,7 +61,7 @@ export function ArchitectureView({
 
   useEffect(() => {
     let active = true;
-    fetch('/api/project-files')
+    apiFetch('/api/project-files')
       .then((r) => r.json())
       .then((data) => {
         if (!active) return;

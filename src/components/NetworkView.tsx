@@ -27,6 +27,7 @@ import type {
   NetworkStatusResponse,
   WifiScanNetwork,
 } from '../types';
+import { apiFetch } from '../lib/authFetch';
 
 interface NetworkViewProps {
   onNotify: (tone: 'success' | 'error', message: string) => void;
@@ -106,7 +107,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
     async (forceHotspotForm = false) => {
       setLoading(true);
       try {
-        const res = await fetch('/api/network');
+        const res = await apiFetch('/api/network');
         const json = await res.json();
         if (!res.ok) throw new Error(json.detail || 'Unable to read network status.');
         syncFromResponse(json as NetworkStatusResponse, forceHotspotForm);
@@ -143,7 +144,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
         .split(/[,\s]+/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const res = await fetch('/api/network/interface/ipv4', {
+      const res = await apiFetch('/api/network/interface/ipv4', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -169,7 +170,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
   const handleWifiScan = async () => {
     setScanning(true);
     try {
-      const res = await fetch('/api/network/wifi/scan', { method: 'POST' });
+      const res = await apiFetch('/api/network/wifi/scan', { method: 'POST' });
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Wi-Fi scan failed.');
       setScanResults(Array.isArray(json.networks) ? (json.networks as WifiScanNetwork[]) : []);
@@ -188,7 +189,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
     }
     setBusyKey('wifi:connect');
     try {
-      const res = await fetch('/api/network/wifi/connect', {
+      const res = await apiFetch('/api/network/wifi/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -212,7 +213,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
   const handleWifiActivate = async (name: string) => {
     setBusyKey(`wifi:activate:${name}`);
     try {
-      const res = await fetch('/api/network/wifi/activate', {
+      const res = await apiFetch('/api/network/wifi/activate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name }),
@@ -231,7 +232,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
   const handleWifiForget = async (name: string) => {
     setBusyKey(`wifi:forget:${name}`);
     try {
-      const res = await fetch('/api/network/wifi/forget', {
+      const res = await apiFetch('/api/network/wifi/forget', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name }),
@@ -258,7 +259,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
 
     setBusyKey(`wifi:priority:${moved}`);
     try {
-      const res = await fetch('/api/network/wifi/priority', {
+      const res = await apiFetch('/api/network/wifi/priority', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ order: reordered }),
@@ -283,7 +284,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
     }
     setBusyKey(`wifi:priority:${name}`);
     try {
-      const res = await fetch('/api/network/wifi/priority', {
+      const res = await apiFetch('/api/network/wifi/priority', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, priority: parsed }),
@@ -325,7 +326,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
               cidr: apCidr.trim() || '10.42.0.1/24',
               autoFallbackOnBoot: apAutoFallback,
             };
-      const res = await fetch(`/api/network/hotspot/${action}`, {
+      const res = await apiFetch(`/api/network/hotspot/${action}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -349,7 +350,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
   }) => {
     setBusyKey('nat:update');
     try {
-      const res = await fetch('/api/network/nat', {
+      const res = await apiFetch('/api/network/nat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -376,7 +377,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
   ) => {
     setBusyKey(`ethsetup:${mode}`);
     try {
-      const res = await fetch('/api/network/eth-setup', {
+      const res = await apiFetch('/api/network/eth-setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -400,7 +401,7 @@ export function NetworkView({ onNotify }: NetworkViewProps) {
     setBusyKey('wifi:client-mode');
     setScanning(true);
     try {
-      const res = await fetch('/api/network/wifi/client-mode', {
+      const res = await apiFetch('/api/network/wifi/client-mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ iface: data?.wifiInterface || undefined }),

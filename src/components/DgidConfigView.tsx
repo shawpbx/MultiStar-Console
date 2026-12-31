@@ -27,6 +27,7 @@ import type {
   YsfRoutingMode,
   YsfServicesResponse,
 } from '../types';
+import { apiFetch } from '../lib/authFetch';
 
 interface DgidConfigViewProps {
   onNotify: (tone: 'success' | 'error', message: string) => void;
@@ -93,7 +94,7 @@ export function DgidConfigView({ onNotify, onRoutingModeChange }: DgidConfigView
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/ysf-services');
+      const res = await apiFetch('/api/ysf-services');
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Failed to load DG-ID configuration.');
       syncFormFromPayload(json as YsfServicesResponse);
@@ -148,7 +149,7 @@ export function DgidConfigView({ onNotify, onRoutingModeChange }: DgidConfigView
   const handleRoutingMode = async (mode: YsfRoutingMode) => {
     setBusyKey(`mode:${mode}`);
     try {
-      const res = await fetch('/api/ysf-services/routing-mode', {
+      const res = await apiFetch('/api/ysf-services/routing-mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode }),
@@ -176,7 +177,7 @@ export function DgidConfigView({ onNotify, onRoutingModeChange }: DgidConfigView
   ) => {
     setBusyKey(`${service}:${action}`);
     try {
-      const res = await fetch(`/api/ysf-services/${service}/${action}`, { method: 'POST' });
+      const res = await apiFetch(`/api/ysf-services/${service}/${action}`, { method: 'POST' });
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || `Failed to ${action} ${service}.`);
       if (json.data) syncFormFromPayload(json.data as YsfServicesResponse);
@@ -195,7 +196,7 @@ export function DgidConfigView({ onNotify, onRoutingModeChange }: DgidConfigView
     }
     setBusyKey(`inst:${dgId}:${action}`);
     try {
-      const res = await fetch(`/api/ysf-services/instances/${dgId}/${action}`, { method: 'POST' });
+      const res = await apiFetch(`/api/ysf-services/instances/${dgId}/${action}`, { method: 'POST' });
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || `Failed to ${action} DG-ID ${dgId} bridge.`);
       if (json.data) syncFormFromPayload(json.data as YsfServicesResponse);
@@ -214,7 +215,7 @@ export function DgidConfigView({ onNotify, onRoutingModeChange }: DgidConfigView
   ) => {
     setBusyKey(`alloc:${type}`);
     try {
-      const res = await fetch('/api/ysf-services/broker/allocate', {
+      const res = await apiFetch('/api/ysf-services/broker/allocate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -252,7 +253,7 @@ export function DgidConfigView({ onNotify, onRoutingModeChange }: DgidConfigView
     }
     setBusyKey('rebalance');
     try {
-      const res = await fetch('/api/ysf-services/broker/rebalance', {
+      const res = await apiFetch('/api/ysf-services/broker/rebalance', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
@@ -271,7 +272,7 @@ export function DgidConfigView({ onNotify, onRoutingModeChange }: DgidConfigView
   const handleDisableGlobalCrossModes = async () => {
     setBusyKey('disable-cm');
     try {
-      const res = await fetch('/api/ysf-services/broker/disable-global-crossmodes', { method: 'POST' });
+      const res = await apiFetch('/api/ysf-services/broker/disable-global-crossmodes', { method: 'POST' });
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Failed to disable global cross-modes.');
       if (json.data) syncFormFromPayload(json.data as YsfServicesResponse);
@@ -286,7 +287,7 @@ export function DgidConfigView({ onNotify, onRoutingModeChange }: DgidConfigView
   const handleSave = async () => {
     setSaving(true);
     try {
-      const res = await fetch('/api/ysf-services/config', {
+      const res = await apiFetch('/api/ysf-services/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

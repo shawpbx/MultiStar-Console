@@ -326,3 +326,77 @@ class AuthManager:
                 "message": "Credentials updated successfully.",
                 **fresh,
             }
+
+
+def _apply_auth_file_ownership(auth_file: Path) -> None:
+    if os.geteuid() != 0:
+        return
+    try:
+        import grp
+        import pwd
+
+        uid = pwd.getpwnam("multistarconsole").pw_uid
+        gid = grp.getgrnam("mmdvm").gr_gid
+        os.chown(str(auth_file), uid, gid)
+    except (ImportError, KeyError, OSError):
+        pass
+
+
+def _cli_main() -> int:
+    import argparse
+    import getpass
+    import sys
+
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.auth",
+        description="Manage MultiStarConsole administrator login credentials.",
+    )
+    parser.add_argument(
+        "--auth-file",
+        default=os.getenv("MULTISTAR_AUTH_FILE", "/etc/mmdvmhost/auth.json"),
+        help="Path to auth.json (default: /etc/mmdvmhost/auth.json)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    set_cmd = sub.add_parser("set-password", help="Interactively set or change the admin password")
+    set_cmd.add_argument("--user", "-u", default="", help="Admin username (defaults to existing username or 'admin')")
+
+    sub.add_parser("reset", help="Remove saved credentials to re-enable first-run web setup")
+
+    args = parser.parse_args()
+    auth_path = Path(args.auth_file).resolve()
+    mgr = AuthManager(auth_path)
+
+    if args.command == "reset":
+        if auth_path.exists():
+            auth_path.unlink()
+            print(f"Removed {auth_path}. Restart multistarconsole-web.service to re-enable first-run setup.")
+        else:
+            print(f"No saved credential file found at {auth_path}.")
+        return 0
+
+    existing = mgr._read_saved_record()
+    default_user = args.user.strip() or (existing["username"] if existing else "admin")
+    try:
+        username = _validate_username(default_user)
+        new_pw = getpass.getpass(f"New password for '{username}' (min 8 chars): ")
+        _validate_password(new_pw, "New password")
+        confirm_pw = getpass.getpass("Confirm new password: ")
+        if not hmac.compare_digest(new_pw.encode("utf-8"), confirm_pw.encode("utf-8")):
+            print("Error: Passwords do not match.", file=sys.stderr)
+            return 1
+        salt_hex, hash_hex = _hash_password(new_pw)
+        mgr._write_saved_record(username, salt_hex, hash_hex)
+        _apply_auth_file_ownership(auth_path)
+        print(f"Updated administrator password for '{username}' in {auth_path}.")
+        return 0
+    except AuthError as exc:
+        print(f"Error: {exc.detail}", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

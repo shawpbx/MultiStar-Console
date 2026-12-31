@@ -22,7 +22,7 @@ import type {
   NodeBeacon,
   SimulatePeerPayload,
 } from '../../beacon/types';
-import { streamSseWithAuth } from '../lib/authFetch';
+import { apiFetch, streamSseWithAuth } from '../lib/authFetch';
 
 interface FleetStatusPageProps {
   onNotify?: (tone: 'success' | 'error', text: string) => void;
@@ -254,7 +254,7 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
   const handleBroadcastNow = async () => {
     setBroadcasting(true);
     try {
-      const res = await fetch('/api/fleet/broadcast', { method: 'POST' });
+      const res = await apiFetch('/api/fleet/broadcast', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Broadcast failed');
       if (data.snapshot) setSnapshot(data.snapshot);
@@ -284,7 +284,7 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
         siteNote: ovSiteNote.trim(),
         extraPorts: parsePortsText(ovExtraPorts),
       };
-      const res = await fetch('/api/fleet/config', {
+      const res = await apiFetch('/api/fleet/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -304,7 +304,7 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
   const submitSimulatedPeer = async (payload: SimulatePeerPayload, label?: string) => {
     setSimulating(true);
     try {
-      const res = await fetch('/api/fleet/simulate', {
+      const res = await apiFetch('/api/fleet/simulate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -348,7 +348,7 @@ export function FleetStatusPage({ onNotify, standalone = false }: FleetStatusPag
       const url = instanceId
         ? `/api/fleet/simulate/${encodeURIComponent(instanceId)}`
         : '/api/fleet/simulate';
-      const res = await fetch(url, { method: 'DELETE' });
+      const res = await apiFetch(url, { method: 'DELETE' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to remove simulated peer');
       if (data.snapshot) setSnapshot(data.snapshot);

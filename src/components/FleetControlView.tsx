@@ -23,6 +23,7 @@ import type {
   RegisteredAgent,
 } from '../types';
 import { FleetPairingPanel } from './FleetPairingPanel';
+import { apiFetch } from '../lib/authFetch';
 
 interface FleetControlViewProps {
   onNotify: (tone: 'success' | 'error', text: string) => void;
@@ -84,7 +85,7 @@ export function FleetControlView({ onNotify }: FleetControlViewProps) {
   const fetchFleet = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const res = await fetch('/api/fleet/status');
+      const res = await apiFetch('/api/fleet/status');
       if (!res.ok) throw new Error('Unable to load fleet status');
       const data: FleetStatusResponse = await res.json();
       setFleet(data);
@@ -113,7 +114,7 @@ export function FleetControlView({ onNotify }: FleetControlViewProps) {
   const handleSetRole = async (role: FleetRole) => {
     setBusy(true);
     try {
-      const res = await fetch('/api/fleet/role', {
+      const res = await apiFetch('/api/fleet/role', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ role }),
@@ -132,7 +133,7 @@ export function FleetControlView({ onNotify }: FleetControlViewProps) {
   const handleRegisterAgent = async (name: string, notes: string) => {
     setBusy(true);
     try {
-      const res = await fetch('/api/fleet/controller/agents', {
+      const res = await apiFetch('/api/fleet/controller/agents', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, notes }),
@@ -154,7 +155,7 @@ export function FleetControlView({ onNotify }: FleetControlViewProps) {
   const handleRotateToken = async (agentId: string) => {
     setBusy(true);
     try {
-      const res = await fetch(`/api/fleet/controller/agents/${agentId}/rotate-token`, { method: 'POST' });
+      const res = await apiFetch(`/api/fleet/controller/agents/${agentId}/rotate-token`, { method: 'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to rotate token');
       if (data.fleet) setFleet(data.fleet);
@@ -171,7 +172,7 @@ export function FleetControlView({ onNotify }: FleetControlViewProps) {
   const handleDeleteAgent = async (agentId: string) => {
     setBusy(true);
     try {
-      const res = await fetch(`/api/fleet/controller/agents/${agentId}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/fleet/controller/agents/${agentId}`, { method: 'DELETE' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to remove Agent');
       if (data.fleet) setFleet(data.fleet);
@@ -190,7 +191,7 @@ export function FleetControlView({ onNotify }: FleetControlViewProps) {
   ) => {
     setBusy(true);
     try {
-      const res = await fetch(`/api/fleet/controller/agents/${agentId}/commands`, {
+      const res = await apiFetch(`/api/fleet/controller/agents/${agentId}/commands`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ type, payload }),
@@ -209,7 +210,7 @@ export function FleetControlView({ onNotify }: FleetControlViewProps) {
   const handleSimulateCheckIn = async (agentId: string) => {
     setBusy(true);
     try {
-      const res = await fetch(`/api/fleet/controller/agents/${agentId}/simulate-checkin`, { method: 'POST' });
+      const res = await apiFetch(`/api/fleet/controller/agents/${agentId}/simulate-checkin`, { method: 'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Simulated check-in failed');
       if (data.fleet) setFleet(data.fleet);
@@ -236,7 +237,7 @@ export function FleetControlView({ onNotify }: FleetControlViewProps) {
   }) => {
     setBusy(true);
     try {
-      const res = await fetch('/api/fleet/agent/config', {
+      const res = await apiFetch('/api/fleet/agent/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -255,7 +256,7 @@ export function FleetControlView({ onNotify }: FleetControlViewProps) {
   const handleSyncNow = async () => {
     setBusy(true);
     try {
-      const res = await fetch('/api/fleet/agent/sync-now', { method: 'POST' });
+      const res = await apiFetch('/api/fleet/agent/sync-now', { method: 'POST' });
       const data = await res.json();
       if (data.fleet) setFleet(data.fleet);
       if (!res.ok) throw new Error(data.detail || 'Push/Pull sync failed');

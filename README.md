@@ -72,6 +72,47 @@ sudo reboot
 
 ---
 
+## Changing or Resetting the Admin Password (Command Line)
+
+Credentials are stored as a salted `scrypt` hash in `/etc/mmdvmhost/auth.json` (`0600`). To change or reset the dashboard login over SSH without exposing your password in shell history:
+
+### Option 1: Interactive Password Tool (Recommended)
+
+```bash
+# Change the password for the existing admin account (default: admin)
+sudo multistarconsole-passwd
+
+# Or change both the username and password
+sudo multistarconsole-passwd --user mycallsign
+```
+
+This prompts interactively (masked input), updates `/etc/mmdvmhost/auth.json`, and restarts `multistarconsole-web.service` to sign out existing sessions.
+
+### Option 2: Run the Python Helper Directly
+
+If `multistarconsole-passwd` has not been installed yet, run the built-in CLI directly from `/opt/multistarconsole`:
+
+```bash
+cd /opt/multistarconsole
+sudo MULTISTAR_AUTH_FILE=/etc/mmdvmhost/auth.json \
+  /opt/multistarconsole/venv/bin/python -m backend.auth set-password --user admin
+sudo systemctl restart multistarconsole-web.service
+```
+
+### Option 3: Reset Back to the First-Run Setup Screen
+
+If you want to clear the saved login and set up a new admin account in the browser:
+
+```bash
+sudo multistarconsole-passwd --reset
+# Or manually:
+sudo rm -f /etc/mmdvmhost/auth.json && sudo systemctl restart multistarconsole-web.service
+```
+
+> **Note:** If you explicitly configured `MULTISTAR_ADMIN_PASSWORD` in a systemd override or `.env` file, that environment variable overrides `/etc/mmdvmhost/auth.json` until updated or removed.
+
+---
+
 ## Updating from the Command Line
 
 ### Fast Dashboard & Backend Update (No C++ Recompile)
